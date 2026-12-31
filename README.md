@@ -2,6 +2,17 @@
 
 <p><img src="src/app.ico" alt="Echo's Wallpaper icon" width="64" height="64"></p>
 
+## Screenshots
+
+The light parchment photo wall, browsing the combined feed from the built-in sources:
+
+![Echo's Wallpaper — light parchment photo wall](docs/screenshots/main-window.png)
+
+The dark vinyl gallery, with the featured wallpaper, rotation interval and filmstrip:
+
+![Echo's Wallpaper — dark vinyl gallery](docs/screenshots/dark-gallery.png)
+
+
 **English** | [中文](#中文)
 
 Echo's Wallpaper is a Windows desktop application for discovering, previewing, collecting, and automatically rotating wallpapers. It is built with Python, Tkinter, and Pillow, supports multiple monitors, and works with several wallpaper sources that do not require an API key.
@@ -133,6 +144,16 @@ The source code is released under the [MIT License](LICENSE). Wallpapers retriev
 ## 中文
 
 **Echo's Wallpaper** 是一款 Windows 桌面壁纸应用，用于发现、预览、收藏和自动更换壁纸。项目使用 Python、Tkinter 和 Pillow 开发，支持多显示器；不配置 API Key 也可以使用多个免密钥图源。
+
+### 界面截图
+
+浅色羊皮纸照片墙，浏览内置图源合并的壁纸流：
+
+![Echo's Wallpaper — 浅色羊皮纸照片墙](docs/screenshots/main-window.png)
+
+暗色黑胶展厅，展示精选壁纸、轮换间隔与底部胶片条：
+
+![Echo's Wallpaper — 暗色黑胶展厅](docs/screenshots/dark-gallery.png)
 
 ### 功能
 
