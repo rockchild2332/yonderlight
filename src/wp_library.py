@@ -10,6 +10,8 @@ import time
 
 from wp_const import DATA_DIR, atomic_write
 from wp_net import http_get, log
+from wp_provenance import (verified_provenance, verified_asset, valid_fingerprint,
+                           content_fingerprint)
 from wp_settings import (
     _as_finite_ts,
     _as_int,
@@ -396,11 +398,20 @@ def scan_library(directory):
                     log(f"library index save fail: {e}")
 
     by_digest = {}
+    from wp_history import registered_files, file_fingerprint
+    generated = registered_files()
     for path, entry in records:
         try:
             digest = entry.get("digest") or path
             hash(digest)
             item = _item_from_entry(path, entry)
+            record = generated.get(norm_path(path), {})
+            proof = verified_provenance(record)
+            if proof:
+                fp = file_fingerprint(path) or {}
+                if record.get("sha256") == fp.get("sha256") and record.get("size") == fp.get("size"):
+                    item.update(proof)
+                    item["_provenance_fingerprint"] = valid_fingerprint(fp)
         except Exception as e:
             log(f"library item skip {path}: {e}")
             continue
@@ -412,7 +423,11 @@ def scan_library(directory):
         if path not in aliases:
             aliases.append(path)
         # 展示保留较新的一份，其余路径留给收藏回查；原文件一律不动。
-        if float(item.get("_mtime") or 0) >= float(old.get("_mtime") or 0):
+        # Do not transfer provenance by an index-cache digest alone. Keep the
+        # actual verified file as representative, if only one duplicate has proof.
+        item_verified, old_verified = bool(verified_provenance(item)), bool(verified_provenance(old))
+        newer = float(item.get("_mtime") or 0) >= float(old.get("_mtime") or 0)
+        if (item_verified and not old_verified) or (item_verified == old_verified and newer):
             item["_aliases"] = aliases
             by_digest[digest] = item
         else:
@@ -451,7 +466,10 @@ def _fav_at(meta, index):
 
 
 def _fav_copy_index():
+    from wp_preview_cache import _safe_directory
     index = {}
+    if not _safe_directory(FAV_DIR):
+        return index
     try:
         with os.scandir(FAV_DIR) as entries:
             for entry in entries:
@@ -488,6 +506,28 @@ def _str_val(mapping, key, default=""):
     return val if isinstance(val, str) else default
 
 
+def _verified_saved_copy(path, saved_file, meta):
+    """Trust only the exact pinned bytes; short-circuit size/missing/reparse files."""
+    expected = valid_fingerprint(meta.get("favorite_fingerprint"))
+    if not expected or not path or not saved_file or os.path.basename(path) != saved_file:
+        return {}
+    try:
+        if os.path.islink(path) or getattr(os.path, "isjunction", lambda _: False)(path):
+            return {}
+        before = os.stat(path, follow_symlinks=False)
+        if before.st_size != expected["size"]:
+            return {}
+        from wp_history import file_fingerprint
+        actual = file_fingerprint(path)
+        after = os.stat(path, follow_symlinks=False)
+        if (before.st_mtime_ns, before.st_ctime_ns, before.st_ino, before.st_size) != (
+                after.st_mtime_ns, after.st_ctime_ns, after.st_ino, after.st_size):
+            return {}
+        return expected if actual == expected else {}
+    except OSError:
+        return {}
+
+
 def favorite_items(st):
     st = st if isinstance(st, dict) else {}
     favs = st.get("favorites") if isinstance(st.get("favorites"), list) else []
@@ -499,13 +539,19 @@ def favorite_items(st):
         m = meta_of(st, sid)
         saved = safe_saved_file(sid, m.get("saved_file", ""))
         copy_path = _lookup_fav_copy(sid, saved, copies)
-        offline = bool(copy_path)
+        offline = bool(copy_path or saved or m.get("favorite_fingerprint"))
+        proof = verified_provenance({"sid": sid, **m})
+        local_fp = _verified_saved_copy(copy_path, saved, m) if offline and proof else {}
+        invalid = bool(offline and (not copy_path or ((proof or sid.startswith("w")) and (not proof or not local_fp))))
+        if invalid:
+            proof = {}
+            copy_path = ""
         full = copy_path if offline else _str_val(m, "full")
         thumb = copy_path if offline else _str_val(m, "thumb")
         thumb_fb = copy_path if offline else _str_val(m, "thumb_fb")
         item = {
             "sid": sid,
-            "author": _str_val(m, "author"),
+            "author": _str_val(m, "author") if proof or (not invalid and not sid.startswith("w")) else "",
             "thumb": thumb,
             "full": full,
             "thumb_fb": thumb_fb,
@@ -515,7 +561,13 @@ def favorite_items(st):
             "_at": _fav_at(m, i),
             "_src": "fav",
             "_offline": offline,
+            "_invalid_offline": invalid,
         }
+        if local_fp and proof:
+            item["_provenance_fingerprint"] = local_fp
+        item.update(proof)
+        if not offline and sid.startswith("w") and not verified_asset(item, full):
+            item.update(full="", thumb="", thumb_fb="")
         if saved:
             item["saved_file"] = saved
         out.append(item)
@@ -533,13 +585,6 @@ def _resolve_full_url(item):
         if "{w}" in f or "{h}" in f:
             return f.replace("{w}", str(int(w))).replace("{h}", str(int(h)))
         return f
-    sid = str(item.get("sid") or "")
-    if sid[:1] == "p" and len(sid) > 1:
-        try:
-            from wp_sources import full_url
-            return full_url(item, w, h) or ""
-        except Exception as e:
-            log(f"full_url fallback: {e}")
     return ""
 
 
@@ -557,6 +602,15 @@ def _read_item_bytes(item):
     return http_get(url)
 
 
+class PinnedFavorite(str):
+    """Filename-compatible worker result including proof for the bytes actually pinned."""
+    def __new__(cls, name, fingerprint=None, provenance=None):
+        obj = super().__new__(cls, name)
+        obj.fingerprint = valid_fingerprint(fingerprint)
+        obj.provenance = verified_provenance(provenance)
+        return obj
+
+
 def pin_favorite(item):
     """将收藏图片原子落盘为 sid 绑定的私有离线副本。"""
     if not isinstance(item, dict):
@@ -570,6 +624,13 @@ def pin_favorite(item):
         raise
     except Exception as e:
         raise PinFavoriteError(f"未离线保存，可重试: {e}") from e
+    proof = verified_provenance(item)
+    fp = content_fingerprint(data) if proof else {}
+    if proof:
+        from wp_preview_cache import classify_image_request
+        kind = classify_image_request(item, _resolve_full_url(item))
+        if not fp or (kind == "local" and fp != valid_fingerprint(item.get("_provenance_fingerprint"))):
+            raise PinFavoriteError("收藏来源无法验证 / Favorite source could not be verified")
     ext, _w, _h = _validate_image_bytes(data)
     name = sid + ext
     if not safe_saved_file(sid, name):
@@ -594,7 +655,7 @@ def pin_favorite(item):
                     os.remove(old_path)
                 except OSError:
                     pass
-    return name
+    return PinnedFavorite(name, fp, proof)
 
 
 def _legal_import_text(val, maxlen=512):
@@ -602,15 +663,6 @@ def _legal_import_text(val, maxlen=512):
         return None
     s = val.strip()
     if not s or len(s) > maxlen or any(ord(ch) < 32 for ch in s):
-        return None
-    return s
-
-
-def _legal_import_locator(val):
-    s = _legal_import_text(val, 2048)
-    if not s or s.lower().startswith(("javascript:", "data:", "file:", "vbscript:")):
-        return None
-    if ".." in s.replace("\\", "/").split("/"):
         return None
     return s
 
@@ -623,10 +675,18 @@ def _sanitize_import_meta(sid, meta):
         text = _legal_import_text(meta.get(key), lim)
         if text:
             out[key] = text
-    for key in ("thumb", "full", "thumb_fb"):
-        loc = _legal_import_locator(meta.get(key))
-        if loc:
-            out[key] = loc
+    # Imports are metadata only, never a trusted API result or local-path authority.
+    # Preserve the claimed credit separately as inert text for export/audit.
+    incoming_credit = meta.get("imported_attribution")
+    incoming_credit = incoming_credit if isinstance(incoming_credit, dict) else meta
+    credit = {}
+    for key, lim in (("author", 180), ("source_page", 2048),
+                     ("license_name", 80), ("license_url", 2048)):
+        text = _legal_import_text(incoming_credit.get(key), lim)
+        if text:
+            credit[key] = text
+    if credit and ("license_name" in credit or "source_page" in credit):
+        out["imported_attribution"] = credit
     for key in ("w", "h"):
         if key in meta:
             dim = _as_int(meta.get(key), None, lo=0, hi=100000)
@@ -641,6 +701,8 @@ def _sanitize_import_meta(sid, meta):
 
 def _fill_missing_meta(local, incoming):
     base = dict(local) if isinstance(local, dict) else {}
+    if base.get("commons_verified") is True:
+        return base  # do not fill a locally verified record with untrusted claims
     for key, val in _sanitize_import_meta("", incoming).items():
         if base.get(key) in (None, "", 0):
             base[key] = val
@@ -728,18 +790,28 @@ def export_metadata(st):
     st = copy.deepcopy(st) if isinstance(st, dict) else {}
     normalize_settings(st, raw=st)
     meta = {}
+    copies = _fav_copy_index()
     for sid, m in (st.get("fav_meta") or {}).items():
         if not isinstance(m, dict):
             continue
-        item = dict(m)
-        saved = safe_saved_file(sid, item.get("saved_file", ""))
+        item = _sanitize_import_meta(sid, m)
+        proof = verified_provenance({"sid": sid, **m})
+        saved = safe_saved_file(sid, m.get("saved_file", ""))
+        copy_path = _lookup_fav_copy(sid, saved, copies)
+        if proof and (copy_path or saved or m.get("favorite_fingerprint")):
+            if not _verified_saved_copy(copy_path, saved, m):
+                proof = {}
+                item.pop("author", None)  # the former credit remains inert only
+        if proof:
+            item.pop("imported_attribution", None)
+            item.update(proof)
         if saved:
             item["saved_file"] = saved
         else:
             item.pop("saved_file", None)
         meta[sid] = item
     return {
-        "app": "Echo's Wallpaper",
+        "app": "Yonderlight",
         "kind": "favorites-metadata",
         "exported_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "favorites": list(st.get("favorites") or []),

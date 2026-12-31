@@ -43,7 +43,7 @@ def _thread_excepthook(args):
 
 threading.excepthook = _thread_excepthook
 # App.__init__ 会 load_settings → check_wall_dir(wall_dir)。默认目录在本机是
-# %USERPROFILE%\Pictures\WallpaperPicker：会 makedirs、写 .wp_probe、随后 _mine_items 扫描真实成品。预写
+# 原个人版默认目录：会 makedirs、写 .wp_probe、随后 _mine_items 扫描真实成品。预写
 # settings 把 wall_dir 指到临时目录，保证冒烟不碰用户壁纸。
 os.makedirs(_SMOKE_DATA, exist_ok=True)
 with open(os.path.join(_SMOKE_DATA, "settings.json"), "w", encoding="utf-8") as _sf:
@@ -180,7 +180,7 @@ try:
     app.q_var.set(q_placeholder());app._ph_active=True
     app.set_ui_lang("zh")
     _drain_ui()
-    chk("D218-2a placeholder does not become search", il.current_lang()=="zh" and is_placeholder_text(app.q_var.get()) and app._ph_active)
+    chk("D218-2a placeholder does not become search", il.current_lang()=="zh" and app.q_var.get()=="" and app._ph_active and app._search_hint_lbl.cget("text")==q_placeholder())
     app.q_var.set("mountain");app._ph_active=False
     if getattr(app,"_search_ctrl",None):app._search_ctrl._ph_active=False
     app.set_ui_lang("en")

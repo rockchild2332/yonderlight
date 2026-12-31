@@ -14,6 +14,7 @@ from wp_net import http_get as _default_http_get
 from wp_controls_buttons import RoundedButton
 from wp_interactive_image import (_fit_cover_rounded, check_cancelled, cancellable_slot,
                                   interactive_download, write_active, decode_rgb)
+from wp_provenance import verified_provenance
 from wp_preview_cache import (classify_image_request, local_image_path, read_active,
                               hero_cache_path as _preview_cache_path, legacy_preview_path)
 from wp_sources import (
@@ -575,7 +576,7 @@ class VinylShowcaseController(FilmstripJobs):
         author, title = (item.get("author") or t("未知作者", "Unknown Artist")), (item.get("label") or t("无题", "Untitled Study"))
         if self._meta_tag is not None: _quiet(self._meta_tag.configure, text=f"{res}  •  {src}")
         if self._title_lbl is not None: _quiet(self._title_lbl.configure, text=title)
-        if self._author_lbl is not None: _quiet(self._author_lbl.configure, text=f"{author}  /  {res}")
+        if self._author_lbl is not None: _quiet(self._author_lbl.configure, text="  /  ".join(x for x in (author, res, verified_provenance(item).get("license_name")) if x))
 
     def _draw_main_placeholder(self, text):
         cv = self._main_cv
@@ -767,7 +768,7 @@ class VinylShowcaseController(FilmstripJobs):
                 if not cached_thumb:
                     try:
                         url = thumb_url(item)
-                        data = fetch(url, 25) if classify_image_request({}, url) == "remote" else None
+                        data = fetch(url, 25) if classify_image_request(item, url) == "remote" else None
                         if data:
                             rgb = decode_rgb(data, cancel_event, 2_000_000)
                             pil, tint = picture(rgb)

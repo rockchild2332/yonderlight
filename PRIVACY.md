@@ -1,0 +1,7 @@
+# Privacy / 隐私
+
+- Local wallpapers, selections, indexes, rotation settings and collections remain on the device. Public-edition storage uses a distinct application data location; it never automatically reads/install-migrates a personal edition. Environment overrides are intended for isolated testing.
+- When using online Commons discovery, the requested public search term and network request metadata are sent to the official Wikimedia endpoint. Image downloads request the corresponding official media URL. No account or application API key is required. See [Wikimedia Privacy Policy](https://foundation.wikimedia.org/wiki/Policy:Privacy_policy).
+- In ordinary local browsing/rotation, no local file path or local picture bytes are sent to external services. Third-party translation and legacy photo-page metadata fetching are disabled in the public build. The UI must not send a private filename as an online search automatically.
+- No analytics, cloud sync, bundled cache, advertising, or secret credentials. Users may choose local-only mode and may delete the public-edition data directory after quitting the application to erase local history; back up desired collections first.
+- Network access is restricted to Wikimedia Commons API/media hosts in the public edition. Review and comply with the specific license/source page for downloaded image reuse; do not assume legal rights from file format alone.

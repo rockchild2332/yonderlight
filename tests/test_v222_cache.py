@@ -18,6 +18,7 @@ os.environ.pop("WP_IMPORT_LEGACY", None)
 import wp_sources as sources
 import wp_preview_cache as cache
 from wp_net import RequestCancelled
+from public_media_fixture import item
 
 
 class CacheTests(unittest.TestCase):
@@ -33,78 +34,64 @@ class CacheTests(unittest.TestCase):
         with cache._FAILURE_LOCK:
             cache._FAILURES.clear()
 
-    def remote(self, sid="nTestImage123"):
-        return {"sid": sid}
+    def remote(self, sid="w100"):
+        return item("Synthetic", sid=sid)
 
     def test_local_precedes_remote_identity(self):
         local = str(self.root / "local.jpg")
-        remote = "https://picsum.photos/id/1/3840/2160"
+        remote = self.remote()
+        url = remote["full"]
         fixtures = [
-            ({"sid": "p1", "_src": "fav", "_offline": True}, local, "local", local),
-            ({"sid": "p1", "_local_sid": "l123", "_src": "mine"}, local, "local", local),
-            ({"sid": "p1", "local_path": local}, remote, "local", local),
-            ({"sid": "p1", "_src": "mine"}, remote, "missing_local", ""),
-            ({"sid": "p1", "_offline": True}, remote, "missing_local", ""),
-            ({"sid": "l123"}, remote, "missing_local", ""),
+            (dict(remote, _src="fav", _offline=True), local, "local", local),
+            (dict(remote, _local_sid="l123", _src="mine"), local, "local", local),
+            (dict(remote, local_path=local), url, "local", local),
+            (dict(remote, _src="mine"), url, "missing_local", ""),
+            (dict(remote, _offline=True), url, "missing_local", ""),
+            ({"sid": "l123"}, url, "missing_local", ""),
         ]
-        for item, url, kind, chosen in fixtures:
-            self.assertEqual(cache.classify_image_request(item, url), kind)
-            self.assertEqual(cache.local_image_path(item, url), chosen)
-            self.assertEqual(cache.lightbox_cache_path(item, url), "")
-            self.assertEqual(cache.legacy_preview_path(item, url), "")
-        self.assertEqual(cache.classify_image_request({"sid": "p1"}, remote), "remote")
+        for selected, target, kind, chosen in fixtures:
+            self.assertEqual(cache.classify_image_request(selected, target), kind)
+            self.assertEqual(cache.local_image_path(selected, target), chosen)
+            self.assertEqual(cache.lightbox_cache_path(selected, target), "")
+            self.assertEqual(cache.legacy_preview_path(selected, target), "")
+        self.assertEqual(cache.classify_image_request(remote, url), "remote")
+        self.assertEqual(cache.classify_image_request({"sid": "p1"}, url), "invalid_remote")
         self.assertFalse(list(self.preview.iterdir()))
 
     def test_exact_url_not_dimensions_or_sid_alias_alone(self):
-        p = self.remote("p1")
-        a = "https://picsum.photos/id/1/1920/1200"
-        b = "https://picsum.photos/id/1/3840/2160"
-        c = "https://picsum.photos/id/1/2560/1600"
+        p = self.remote("w1")
+        a, b = p["full"], p["thumb"]
+        c = b.replace("640px-", "320px-")
+        p["thumb_fb"] = c
         paths = [cache.lightbox_cache_path(p, u) for u in (a, b, c)]
         self.assertEqual(len(set(paths)), 3)
-        self.assertRegex(Path(paths[0]).name, r"^p1@lb-[a-f0-9]{16}\.jpg$")
-        self.assertEqual(cache.legacy_preview_path(p, a), sources.preview_cache_path("p1"))
+        self.assertRegex(Path(paths[0]).name, r"^w1@lb-[a-f0-9]{16}\.jpg$")
+        self.assertEqual(cache.legacy_preview_path(p, a), sources.preview_cache_path("w1"))
         self.assertNotEqual(cache.hero_cache_path(p, a, (1920, 1200)), cache.hero_cache_path(p, a, (2560, 1600)))
         self.assertNotEqual(cache.hero_cache_path(p, a), cache.lightbox_cache_path(p, a))
-        # Fixed and width-only providers naturally share a key when the true URL matches.
-        x = self.remote("x123")
-        width = "https://images.pexels.com/photos/123/pexels-photo-123.jpeg?w=3840"
-        self.assertEqual(cache.lightbox_cache_path(x, width), cache.lightbox_cache_path(x, width))
-        self.assertNotEqual(cache.lightbox_cache_path(x, width),
-                            cache.lightbox_cache_path(x, width.replace("3840", "1920")))
-        self.assertNotEqual(cache.lightbox_cache_path(x, width),
-                            cache.lightbox_cache_path(x, width.replace("photo-123", "photo-456")))
-        fixed = "https://www.bing.com/th?id=OHR.Example_UHD.jpg"
-        self.assertEqual(cache.lightbox_cache_path(self.remote("bExample"), fixed),
-                         cache.lightbox_cache_path(self.remote("bExample"), fixed + "#display"))
-        n = self.remote()
-        base = "https://images.unsplash.com/photo-123?w=3840&h=2160&fit=crop"
-        self.assertEqual(cache.lightbox_cache_path(n, base + "&ixid=abc&ixlib=1"),
-                         cache.lightbox_cache_path(n, base + "&ixid=def&ixlib=2"))
-        for suffix in ("&q=80", "&crop=faces", "&ixid=1&fm=png"):
-            self.assertNotEqual(cache.lightbox_cache_path(n, base),
-                                cache.lightbox_cache_path(n, base + suffix))
-        self.assertNotEqual(cache.lightbox_cache_path(n, base),
-                            cache.lightbox_cache_path(n, base.replace("2160", "2400")))
-        other = "https://example.invalid/photo?ixid=a"
-        self.assertNotEqual(cache.lightbox_cache_path(n, other),
-                            cache.lightbox_cache_path(n, other.replace("=a", "=b")))
+        self.assertEqual(cache.lightbox_cache_path(p, a), cache.lightbox_cache_path(p, a))
+        # Public network accepts only exact verified locators, not arbitrary size,
+        # analytics, fragments, other providers or a different Commons photo.
+        for invalid in (a+"?w=3840", a+"#display", b.replace("640px-", "480px-"),
+                        item("Different", sid="w1")["full"], "https://picsum.photos/id/1/3840/2160"):
+            self.assertEqual(cache.classify_image_request(p, invalid), "invalid_remote")
+            self.assertEqual(cache.lightbox_cache_path(p, invalid), "")
+        self.assertEqual(cache.lightbox_cache_path(dict(p, thumb=item("Different")["thumb"]), item("Different")["thumb"]), "")
+        self.assertNotEqual(cache.lightbox_cache_path(p, a), cache.lightbox_cache_path(item("Other", sid="w1"), item("Other")["full"]))
 
     def test_unsafe_sid_and_links_never_create_cache(self):
-        remote = "https://example.invalid/image"
-        for sid in ("../bad", "p../../bad", "p:stream", "pfoo.", "p..foo", "pfoo/bar", "p" * 65):
-            with self.assertRaises(ValueError):
-                cache.lightbox_cache_path({"sid": sid}, remote)
-            with self.assertRaises(ValueError):
-                cache.legacy_preview_path({"sid": sid}, remote)
+        remote = self.remote()
+        for sid in ("../bad", "w../../bad", "w:stream", "wfoo.", "w..foo", "wfoo/bar", "w" * 65, "p1"):
+            self.assertEqual(cache.lightbox_cache_path(dict(remote, sid=sid), remote["full"]), "")
+            self.assertEqual(cache.legacy_preview_path(dict(remote, sid=sid), remote["full"]), "")
         # Reparse checks use a mock to remain portable on unprivileged Windows.
-        dest = cache.lightbox_cache_path(self.remote(), remote)
+        dest = cache.lightbox_cache_path(remote, remote["full"])
         with patch.object(cache, "_linked", side_effect=lambda p: os.path.normcase(str(p)) == os.path.normcase(dest)):
             with self.assertRaises(ValueError):
-                cache.lightbox_cache_path(self.remote(), remote)
+                cache.lightbox_cache_path(remote, remote["full"])
         with patch.object(cache, "_linked", side_effect=lambda p: Path(p) == self.preview):
             with self.assertRaises(ValueError):
-                cache.lightbox_cache_path(self.remote(), remote)
+                cache.lightbox_cache_path(remote, remote["full"])
         self.assertFalse(list(self.preview.iterdir()))
 
     def test_bounded_read_and_cancellation(self):

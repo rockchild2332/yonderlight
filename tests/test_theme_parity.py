@@ -4,6 +4,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 with tempfile.TemporaryDirectory(prefix="wp_theme_parity_") as td:
@@ -70,17 +71,27 @@ with tempfile.TemporaryDirectory(prefix="wp_theme_parity_") as td:
                 app._show_grid_loading('Theme loading fixture', req=req)
                 root.update_idletasks()
                 assert not app._last_items and not app.items
+                grid=app._grid_ctrl
                 if dark:
+                    assert not grid._skel_active and grid._skel_cv is None and not grid._skel_after_jobs
+                    assert not any(app.anim.is_animating(k) for k in ('skel_sweep','skel_breathe'))
+                    grid.paint_skeleton()  # even a direct legacy call may not render hidden vinyl skeleton
+                    assert not grid._skel_active and grid._skel_cv is None
                     assert ctrl._cur_item() is None and ctrl._status_view.winfo_manager()=='place'
                     assert 'Theme loading fixture' in texts(ctrl._status_view)
                     count=len(observed); ctrl._apply_current(); ctrl._toggle_fav_current(); ctrl._on_main_click(); ctrl._on_main_menu(None)
                     assert len(observed)==count, 'stale artwork actionable during loading'
                     assert not actions(ctrl._status_view)
+                else:
+                    assert grid._skel_active and grid._skel_cv is not None and grid._skel_cv.winfo_exists()
+                    assert app.anim.is_animating('skel_breathe')
                 app._render_grid([dict(item)],req=obsolete)
                 assert not app._last_items
                 if dark: assert ctrl._cur_item() is None
                 app._render_grid([dict(item)],req=req)
                 if dark: assert ctrl._cur_item()['sid']==item['sid'] and ctrl._status_view is None
+                assert not grid._skel_active and grid._skel_cv is None and not grid._skel_after_jobs
+                assert not any(app.anim.is_animating(k) for k in ('skel_sweep','skel_breathe'))
                 signatures[theme]=[]
                 for mode in ('mix','source','search','gallery','tag'):
                     if mode in ('gallery','tag'):
@@ -104,7 +115,47 @@ with tempfile.TemporaryDirectory(prefix="wp_theme_parity_") as td:
                 next(b for b in actions(widget).values() if b._text==resolve_empty_state_spec(app)[3][1][0]).invoke()
                 assert app._tab=='gallery'
             assert signatures['light']==signatures['dark'], (lang,signatures)
+            # Cancel a pending sweep restart and rebuild black→white before its old timer would fire.
+            app.set_theme_mode('light'); app.switch_tab('mix')
+            app._show_grid_loading('Switch loading fixture',req=app._bump_load_req())
+            grid=app._grid_ctrl; stale=[]
+            grid._skel_after(lambda: stale.append('old restart'))
+            pending=set(grid._skel_after_jobs)
+            assert pending and pending.issubset(set(root.tk.call('after','info')))
+            app.set_theme_mode('dark'); root.update_idletasks()
+            assert not grid._skel_active and grid._skel_cv is None and not grid._skel_after_jobs
+            assert pending.isdisjoint(set(root.tk.call('after','info')))
+            app._show_grid_loading('Vinyl after switch',req=app._bump_load_req())
+            assert not app._grid_ctrl._skel_active and app._grid_ctrl._skel_cv is None
+            app.set_theme_mode('light'); app.switch_tab('mix')
+            app._show_grid_loading('New white loading',req=app._bump_load_req())
+            newgrid=app._grid_ctrl
+            assert newgrid._skel_active and newgrid._skel_cv is not None
+            time.sleep(.05); root.update()
+            assert not stale, 'canceled skeleton restarted on new canvas'
+            app._render_grid([])
+            assert not newgrid._skel_active and newgrid._skel_cv is None and not newgrid._skel_after_jobs
+            # Leaving the white gallery for any functional page must cancel its hidden skeleton.
+            for origin in ('mix','gallery'):
+                for target in ('rotate','settings','about'):
+                    app.switch_tab(origin)
+                    req=app._bump_load_req()
+                    app._show_grid_loading('Leaving the gallery',req=req)
+                    grid=app._grid_ctrl; stale=[]
+                    assert grid._skel_active and app.anim.is_animating('skel_breathe')
+                    grid._skel_after(lambda: stale.append('page restart'))
+                    pending=set(grid._skel_after_jobs)
+                    assert pending
+                    app.switch_tab(target)
+                    assert app._tab==target and not grid._skel_active and grid._skel_cv is None
+                    assert not grid._skel_after_jobs and pending.isdisjoint(set(root.tk.call('after','info')))
+                    assert not any(app.anim.is_animating(k) for k in ('skel_sweep','skel_breathe'))
+                    app._show_grid_loading('Stale page load',req=req)
+                    app._render_grid([dict(item)],req=req)
+                    assert not grid._skel_active and grid._skel_cv is None and not app._last_items
+                    time.sleep(.03); root.update()
+                    assert not stale and not grid._skel_after_jobs
         assert not errors, errors
-        print('PASS theme parity: zh/en × light/dark, source/search/archive/tag empty actions, stale req and old artwork action suppression, recovery')
+        print('PASS theme parity: zh/en × light/dark, source/search/archive/tag empty actions, stale req and old artwork action suppression, recovery; no hidden skeleton/timer after dark loading, theme switch, or leaving the gallery')
     finally:
         app._quitting=True; app._pump_pause(); root.destroy()

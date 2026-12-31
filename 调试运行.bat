@@ -11,18 +11,18 @@ REM ⚠️ 旧写法 `if not exist "%PY%" set "PY=py -3.14"` 是错的：它把�
 REM    "py -3.14" 塞进 PY，而下一行是 "%PY%" wallpaper_picker_gui.py ——
 REM    cmd 会把整串当成一个含空格的可执行名，报"不是内部或外部命令"。
 REM    正确做法是用**独立变量**承载"解释器 + 参数"这个二元组。
-set "PY=%~dp0.venv\Scripts\python.exe"
+set "PY=%LOCALAPPDATA%\Python\pythoncore-3.14-64\python.exe"
 if exist "%PY%" (
-    set "PY_LAUNCHER=%PY%"
+    set "PY_LAUNCHER="%PY%""
 ) else (
-    py -3.14 -c "import sys" >nul 2>&1
-    if not errorlevel 1 (set "PY_LAUNCHER=py -3.14") else (set "PY_LAUNCHER=python")
+    set "PY_LAUNCHER=python"
+    py -3.14 -c "import sys" >nul 2>&1 && set "PY_LAUNCHER=py -3.14"
 )
 %PY_LAUNCHER% -c "import sys; assert sys.version_info >= (3,13)" >nul 2>&1
 if not "%ERRORLEVEL%"=="0" (
     echo [错误] 找不到可用的 Python 解释器。
-    echo        写死的路径不存在，且 py -3.14 / python 都调不起来。
-    echo        请先安装 Python 3.14，或修改本脚本的 PY 路径。
+    echo        用户目录的 Python 不存在，且 py -3.14 / python 都调不起来。
+    echo        请先安装 Python 3.14 并配置 Python 启动器。
     set "NO_PAUSE="
     if not defined ECHO_WP_NO_PAUSE pause
     exit /b 1

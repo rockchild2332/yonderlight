@@ -300,7 +300,8 @@ def _pick_gallery_item(gallery_provider, st=None):
         pool = list(gallery_provider() or [])
     picked = wp_rotation._try_pick(pool, st if isinstance(st, dict) else {})
     if not picked:
-        raise ValueError("图库为空，先收藏几张或设一张壁纸吧")
+        from wp_i18n import t
+        raise ValueError(t("图库为空，先收藏几张或设一张壁纸吧", "No images in the gallery yet."))
     return picked
 
 
@@ -310,6 +311,8 @@ def rotate_job(st, wall_dir, *, lock=None, mode=None, from_favs=False,
                log_fn=None, ui_fn=None, time_fn=None, hour=None,
                on_state_change=None):
     """持锁执行选图与应用，返回 True/False/None（锁忙）。"""
+    from wp_i18n import t
+    import wp_sources
     st = st if isinstance(st, dict) else {}
     time_fn = time_fn or time.time
     if lock is None:
@@ -319,7 +322,7 @@ def rotate_job(st, wall_dir, *, lock=None, mode=None, from_favs=False,
         if callable(log_fn):
             log_fn("rotate skip: 另一个「设为壁纸」正在进行，本次换图跳过")
         if callable(ui_fn):
-            ui_fn("上一个「设为壁纸」还在进行中，请稍候…")
+            ui_fn(t("上一个「设为壁纸」还在进行中，请稍候…", "Another wallpaper is being applied. Please wait…"))
         return None
     st["rotate_inflight"] = float(time_fn())
     _notify_state(on_state_change)
@@ -343,7 +346,7 @@ def rotate_job(st, wall_dir, *, lock=None, mode=None, from_favs=False,
                     item["label"] = "时段%s · %s" % (win, q) if not label else (
                         "时段%s · %s" % (win, label))
         except ValueError as ex:
-            msg = str(ex) or "没有可用图片"
+            msg = str(ex) or t("没有可用图片", "No eligible images.")
             if callable(log_fn):
                 log_fn("rotate fail %s" % msg)
             if callable(ui_fn):
@@ -353,11 +356,11 @@ def rotate_job(st, wall_dir, *, lock=None, mode=None, from_favs=False,
             if callable(log_fn):
                 log_fn("rotate fail %s" % ex)
             if callable(ui_fn):
-                ui_fn("轮换失败: %s" % str(ex)[:80])
+                ui_fn(t("轮换失败，请重试。", "Rotation failed. Please try again."))
             return False
-        if not isinstance(item, dict):
+        if not wp_sources.public_item_allowed(item):
             if callable(ui_fn):
-                ui_fn("轮换失败: 未选出可用图片")
+                ui_fn(t("轮换失败：未选出符合条件的图片", "Rotation failed: no eligible image selected."))
             return False
         kw = dict(apply_kw or {})
         kw.setdefault("kind", "auto")
@@ -369,7 +372,7 @@ def rotate_job(st, wall_dir, *, lock=None, mode=None, from_favs=False,
             if isinstance(result, dict):
                 err = str(result.get("error") or result.get("note") or "")
             if callable(ui_fn):
-                ui_fn("轮换失败: %s" % (err[:100] if err else "应用失败"))
+                ui_fn(t("轮换失败：应用壁纸失败", "Rotation failed: could not apply wallpaper."))
             return False
         if isinstance(result, dict):
             import wp_apply
@@ -387,20 +390,20 @@ def rotate_job(st, wall_dir, *, lock=None, mode=None, from_favs=False,
             wp_apply.cleanup_after_save(wall_dir, st)
         if callable(ui_fn):
             if not saved:
-                ui_fn("壁纸已更换，但设置未能保存")
+                ui_fn(t("壁纸已更换，但设置未能保存", "Wallpaper changed, but settings could not be saved."))
             else:
                 label = ""
                 note = ""
                 if isinstance(result, dict):
                     label = result.get("label") or item.get("label") or ""
                     note = result.get("note") or ""
-                ui_fn("🎲 已换上 %s%s" % (label, note))
+                ui_fn(t(f"🎲 已换上 {label}{note}", f"🎲 Now showing {label}{note}"))
         return True
     except Exception as ex:
         if callable(log_fn):
             log_fn("rotate fail %s" % ex)
         if callable(ui_fn):
-            ui_fn("轮换失败: %s" % str(ex)[:80])
+            ui_fn(t("轮换失败，请重试。", "Rotation failed. Please try again."))
         return False
     finally:
         try:

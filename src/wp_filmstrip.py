@@ -3,6 +3,7 @@
 import threading
 
 import wp_sources as sources
+from wp_provenance import asset_identity
 from wp_const import CS
 from wp_net import _PROXY_SEM, RequestCancelled, http_get
 from wp_interactive_image import (
@@ -25,9 +26,9 @@ def film_identity(item):
         path = local_image_path(item, url)
         return kind, sid, path
     thumb = str(sources.thumb_url(item) or "")
-    if kind == "remote" or (kind == "invalid_remote" and classify_image_request({}, thumb) == "remote"):
+    if classify_image_request(item, thumb) == "remote":
         return "remote", sid, thumb
-    return kind, sid, ""
+    return ("invalid_remote" if kind == "remote" else kind), sid, ""
 
 
 def load_film_frame(identity, size, event):
@@ -40,13 +41,15 @@ def load_film_frame(identity, size, event):
         rgb = load_local_preview_rgb(
             url, (max(640, size[0] * 2), max(360, size[1] * 2)), event, shrink=False)
     else:
+        if not asset_identity(url):
+            return None
         cache = sources.thumb_path(sid)
         try:
             rgb = decode_rgb(read_active(cache, event, _THUMB_BYTES), event, _THUMB_PIXELS)
         except RequestCancelled:
             raise
         except Exception:
-            if classify_image_request({}, url) != "remote":
+            if not asset_identity(url):
                 return None
             with cancellable_slot(_PROXY_SEM, event):
                 data = interactive_download(http_get, _DEFAULT_HTTP_GET, url, event,

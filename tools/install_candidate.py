@@ -2,7 +2,7 @@
 """把已验收的候选 onedir 安装到本项目根目录。只替换 EXE 与 _internal。
 
 用法：
-    python tools/install_candidate.py src/dist/candidate_<时间戳>/Echo's Wallpaper
+    python tools/install_candidate.py src/dist/candidate_<时间戳>/Yonderlight
 
 不备份旧版。同卷暂存后重命名切换：先放好新 _internal，最后放新 EXE。
 失败精确回滚。旧程序占用或探测失败则拒绝，绝不杀进程。不改 data/。
@@ -18,7 +18,7 @@ import time
 
 _TOOLS = os.path.dirname(os.path.abspath(__file__))
 _PROJECT = os.path.dirname(_TOOLS)
-_APP_NAME = "Echo's Wallpaper"
+_APP_NAME = "Yonderlight"
 _EXE_NAME = _APP_NAME + ".exe"
 _DIST = os.path.join(_PROJECT, "src", "dist")
 
@@ -348,7 +348,7 @@ def _cli_candidate_ok(candidate_dir):
 def parse_args(argv=None):
     p = argparse.ArgumentParser(
         description="安装本项目候选程序到项目根目录，仅替换 EXE 与 _internal。")
-    p.add_argument("candidate", help="必须是 src/dist/candidate_*/Echo's Wallpaper")
+    p.add_argument("candidate", help="必须是 src/dist/candidate_*/Yonderlight")
     return p.parse_args(argv)
 
 
@@ -357,7 +357,7 @@ def main(argv=None):
     try:
         if not _cli_candidate_ok(args.candidate):
             raise RuntimeError(
-                "CLI 只允许本项目 src/dist/candidate_*/Echo's Wallpaper")
+                "CLI 只允许本项目 src/dist/candidate_*/Yonderlight")
         install(args.candidate, _PROJECT, check_version=True)
     except Exception as e:
         print(f"[FAIL] {e}")

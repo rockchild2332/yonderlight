@@ -8,6 +8,7 @@ import time
 
 from wp_const import DATA_DIR, atomic_write
 from wp_net import log
+from wp_provenance import verified_provenance
 import wp_wall
 
 HIST_MAX = 20
@@ -132,7 +133,8 @@ def _load_registry():
             ts = 0
         if isinstance(ts, bool) or not isinstance(ts, (int, float)):
             continue
-        out[_norm(k)] = {"path": path, "size": size, "sha256": sha, "ts": ts}
+        out[_norm(k)] = {"path": path, "size": size, "sha256": sha, "ts": ts,
+                         **verified_provenance(v)}
     return out
 
 
@@ -144,6 +146,7 @@ def _save_registry(reg):
             "size": v.get("size"),
             "sha256": v.get("sha256"),
             "ts": v.get("ts") or 0,
+            **verified_provenance(v),
         }
     raw = json.dumps(payload, ensure_ascii=False, indent=0)
     with atomic_write(_registry_path(), "w", encoding="utf-8") as f:
@@ -214,7 +217,7 @@ def _snapshot_complete(snapshot, path):
     return True
 
 
-def register_generated(path, snapshot=None):
+def register_generated(path, snapshot=None, *, provenance=None):
     """核验写前快照并登记本程序生成的成品，不认领既有用户文件。"""
     if not path or not os.path.isfile(path):
         return False
@@ -235,6 +238,7 @@ def register_generated(path, snapshot=None):
                 prev.update(fp)
                 prev["path"] = ap
                 prev["ts"] = time.time()
+                prev.update(verified_provenance(provenance))
                 reg[key] = prev
                 _save_registry(reg)
                 return True
@@ -254,6 +258,7 @@ def register_generated(path, snapshot=None):
             "size": fp["size"],
             "sha256": fp["sha256"],
             "ts": time.time(),
+            **verified_provenance(provenance),
         }
         _save_registry(reg)
         return True
@@ -285,7 +290,7 @@ def _clean_screens(screens):
     return out
 
 
-def record(st, path, label, sid, screens):
+def record(st, path, label, sid, screens, *, provenance=None):
     """写入一组内存历史（最多保留 20 组，不落盘）。"""
     with _HIST_LOCK:
         hist = _ensure_hist(st)
@@ -297,6 +302,7 @@ def record(st, path, label, sid, screens):
             "ts": time.time(),
             "sid": sid or "",
             "screens": scr,
+            **verified_provenance(provenance),
         }
         if hist:
             last = hist[-1] if isinstance(hist[-1], dict) else {}
@@ -309,6 +315,7 @@ def record(st, path, label, sid, screens):
                 if scr:
                     last["screens"] = scr
                 last["ts"] = entry["ts"]
+                last.update(verified_provenance(provenance))
                 return entry
         hist.append(entry)
         del hist[:-HIST_MAX]
@@ -331,6 +338,7 @@ def history_for_gui(st):
             "ts": e.get("ts") or 0,
             "sid": e.get("sid") or "",
             "screens": _clean_screens(e.get("screens")),
+            **verified_provenance(e),
         })
     return out
 

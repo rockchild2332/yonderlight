@@ -422,7 +422,7 @@ def resolve_item_caption_async(item: dict, on_ready, *, lang=None, max_chars: in
 
 def display_source_name(name):
     raw = str(name or "")
-    return t(raw, {"本地": "Local", "本地图库": "Local archive", "Bing 每日": "Bing Daily", "必应每日": "Bing Daily"}.get(raw, raw))
+    return t({"Wikimedia Commons": "维基共享资源"}.get(raw, raw), {"本地": "Local", "本地图库": "Local archive", "维基共享资源": "Wikimedia Commons"}.get(raw, raw))
 
 
 def display_source_status(text):

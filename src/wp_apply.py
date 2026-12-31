@@ -5,6 +5,7 @@ import threading
 import time
 
 import wp_history
+from wp_provenance import verified_provenance, valid_fingerprint, content_fingerprint
 
 APPLY_LOCK = threading.Lock()
 
@@ -228,10 +229,8 @@ def _is_local_source(item, url):
 
 
 def _default_count_download(sid):
-    s = str(sid or "")
-    if s[:1] == "n" and len(s) > 1:
-        import wp_source_unsplash
-        wp_source_unsplash.unsplash_count_download(s[1:])
+    # Wikimedia Commons has no third-party download callback.
+    return None
 
 
 def _partial_note():
@@ -255,6 +254,7 @@ def _fail(error, **extra):
         "error": error,
         "reused": bool(extra.get("reused")),
         "url": extra.get("url") or "",
+        "provenance": verified_provenance(extra.get("provenance")),
     }
 
 
@@ -268,6 +268,7 @@ def apply_item(item, wall_dir, *, kind=KIND_MANUAL, st=None, fetch=None,
     kind = KIND_AUTO if kind == KIND_AUTO else KIND_MANUAL
     label = item.get("label") or item.get("sid") or ""
     sid = str(item.get("sid") or "")
+    provenance = verified_provenance(item)
     generated = []
     snapshots = {}
     reused = False
@@ -296,6 +297,11 @@ def apply_item(item, wall_dir, *, kind=KIND_MANUAL, st=None, fetch=None,
         data = fetch_fn(url, to, retries)
         if not data:
             return _fail("下载结果为空", label=label, sid=sid, url=url)
+        if provenance and _is_local_source(item, url):
+            actual = content_fingerprint(data)
+            if not actual or actual != valid_fingerprint(item.get("_provenance_fingerprint")):
+                return _fail("本地副本来源已无法验证 / Local source could not be verified",
+                             label=label, sid=sid, url=url)
 
         reuse = _reuse_primary(item, w, h, wall_dir)
         if reuse and _secondary_collision(reuse, prot):
@@ -329,7 +335,7 @@ def apply_item(item, wall_dir, *, kind=KIND_MANUAL, st=None, fetch=None,
         if not screens:
             failed = _fail("设壁纸失败：没有显示器应用成功", path=path, label=label,
                            sid=sid, url=url, generated=generated,
-                           snapshots=snapshots, reused=reused, screens={})
+                           snapshots=snapshots, reused=reused, screens={}, provenance=provenance)
             register_round_files(failed)
             cleanup_after_save(wall_dir, st)
             return failed
@@ -367,10 +373,11 @@ def apply_item(item, wall_dir, *, kind=KIND_MANUAL, st=None, fetch=None,
             "error": "",
             "reused": reused,
             "url": url,
+            "provenance": provenance,
         }
     except Exception as ex:
         failed = _fail(str(ex)[:200], path=path, label=label, sid=sid, url=url,
-                       generated=generated, snapshots=snapshots, reused=reused)
+                       generated=generated, snapshots=snapshots, reused=reused, provenance=provenance)
         register_round_files(failed)
         return failed
 
@@ -390,14 +397,18 @@ def register_round_files(result):
     if not isinstance(result, dict):
         return result
     snaps = result.get("snapshots") or {}
+    provenance = verified_provenance(result.get("provenance"))
     for path in result.get("generated") or []:
         if not path:
             continue
         snap = snaps.get(path) or snaps.get(os.path.abspath(path))
-        if snap is None:
+        if snap is None and not provenance:
             continue
         try:
-            wp_history.register_generated(path, snap)
+            if provenance:
+                wp_history.register_generated(path, snap, provenance=provenance)
+            else:
+                wp_history.register_generated(path, snap)
         except Exception:
             pass
     return result
@@ -423,5 +434,6 @@ def finalize_success(result, st, wall_dir):
         result.get("label") or "",
         result.get("sid") or "",
         result.get("screens") or {},
+        **({"provenance": result["provenance"]} if verified_provenance(result.get("provenance")) else {}),
     )
     return result

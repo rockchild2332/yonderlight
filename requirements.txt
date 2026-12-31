@@ -1,13 +1,8 @@
-# Echo's Wallpaper 运行时依赖（Python 3.13+ / 实测 3.14）
-# 安装：python -m pip install -r requirements.txt
-# 版本下限 = 开发实测版本（pillow 12.3.0 / pystray 0.19.5 / pyinstaller 6.22.3），
-# 设下限不设上限：小版本兼容，且避免钉死版本挡住安全更新。
-
-# 图像解码/缩放/圆角渲染（必需）
-pillow>=12.3.0
-
-# 系统托盘（可选：缺失时应用照常运行，仅无托盘图标，见 gui._setup_tray 的降级分支）
-pystray>=0.19.5
-
-# 仅打包 EXE 时需要（调试运行不需要）
-pyinstaller>=6.22.3
+# Yonderlight · 彼方 — reproducible Windows release environment (Python 3.14)
+# Install: python -m pip install -r requirements.txt
+# Pinned to the tested release build. Review new security releases before updates.
+Pillow==13.0.0
+pystray==0.19.5
+six==1.17.0
+pywin32==312; sys_platform == "win32"
+PyInstaller==6.22.3

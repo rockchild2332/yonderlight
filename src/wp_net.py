@@ -4,6 +4,8 @@ import contextlib, http.client, io, os, socket, ssl, threading, time
 import urllib.error, urllib.parse, urllib.request
 from types import SimpleNamespace
 from wp_const import DATA_DIR, UA
+from wp_public_policy import (require_public_url, public_redirect, public_response_limit,
+                              is_local_path, public_headers, require_public_origin)
 from wp_net_policy import (
     PathPolicy, PATH_PREF_TTL,
     PROXY_REFRESH_SEC, PROXY_REFRESH_ERR_SEC, LEARN_WAIT_SEC,
@@ -53,15 +55,11 @@ def _parse_proxy_addr(srv):
 
 
 def _tcp_alive(srv):
-    """检测代理地址端口是否可连通（兼容裸 IPv6 与多种 scheme）。"""
+    """Validate proxy configuration only; never probe network ports."""
     try:
         host, port = _parse_proxy_addr(srv)
-        if not host:
-            return False
-        conns = socket.create_connection((host, port), timeout=0.8)
-        conns.close()
-        return True
-    except Exception:
+        return bool(host and 0 < port <= 65535)
+    except (ValueError, TypeError):
         return False
 
 
@@ -289,6 +287,7 @@ _STALE_CONN_ERRORS = (
 
 def _new_conn(key, timeout):
     proxy_url, scheme, host, port = key
+    require_public_origin(scheme, host, port)
     if proxy_url:
         p = urllib.parse.urlsplit(proxy_url)
         ph, pp = p.hostname, (p.port or 8080)
@@ -450,21 +449,47 @@ class _StripAuthOnCrossHost(urllib.request.HTTPRedirectHandler):
             port = None
         return (scheme, host, port)
 
+    def http_error_302(self, req, fp, code, msg, headers):
+        location = headers.get("location") or headers.get("uri")
+        if location:
+            try:
+                public_redirect(req.full_url, location)
+            except ValueError:
+                _close_quiet(fp)
+                raise
+        return super().http_error_302(req, fp, code, msg, headers)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
     def redirect_request(self, req, fp, code, msg, headers, newurl):
+        public_redirect(req.full_url, newurl)
         nr = super().redirect_request(req, fp, code, msg, headers, newurl)
         if nr is not None:
-            try:
-                if self._origin(req.full_url) != self._origin(newurl):
-                    for k in list(nr.headers.keys()):
-                        if k.lower() in ("authorization", "proxy-authorization", "cookie"):
-                            del nr.headers[k]
-            except ValueError:
-                pass
+            nr.headers = public_headers(UA, nr.headers)
+            nr.unredirected_hdrs = {}
         return nr
 
 
+class _PublicRequestGuard(urllib.request.BaseHandler):
+    handler_order = 0
+
+    def default_open(self, req):
+        require_public_url(req.full_url)
+        return None
+
+    def http_request(self, req):
+        require_public_url(req.full_url)
+        req.headers = public_headers(UA, req.headers)
+        req.unredirected_hdrs = {}
+        if req.data is not None or req.get_method() != "GET":
+            raise ValueError("Public Commons requests must use GET")
+        return req
+
+    https_request = http_request
+
+
 def _opener_for(use_proxy):
-    handlers = [urllib.request.ProxyHandler(use_proxy if use_proxy else {})]
+    handlers = [_PublicRequestGuard(), urllib.request.ProxyHandler(use_proxy if use_proxy else {})]
     handlers.append(_StripAuthOnCrossHost())
     return urllib.request.build_opener(*handlers)
 
@@ -475,28 +500,19 @@ _ORIG_BUILD_OPENER = urllib.request.build_opener
 
 def _pool_get(url, req_headers, chan, timeout, *, cancel_event=None):
     """使用 HTTP/1.1 Keep-Alive 连接池执行 GET，支持重试陈旧连接、安全重定向与限幅读。"""
-    hdrs = dict(req_headers)
+    hdrs = public_headers(UA, req_headers)
+    initial_limit = public_response_limit(url)
     if not any(k.lower() == "connection" for k in hdrs):
         hdrs["Connection"] = "keep-alive"
     cur_url = url
     deadline = time.monotonic() + max(float(timeout) * 2.0, 0.2)
     for hop in range(_MAX_REDIRECTS + 1):
         _check_cancelled(cancel_event)
-        parts = urllib.parse.urlsplit(cur_url)
-        scheme = (parts.scheme or "").lower()
-        host = parts.hostname
-        if scheme not in ("http", "https") or not host:
-            raise urllib.error.URLError(f"unsupported url: {cur_url}")
-        try:
-            port = parts.port or (443 if scheme == "https" else 80)
-        except ValueError as e:
-            raise urllib.error.URLError(f"invalid url port: {cur_url}") from e
+        parts = require_public_url(cur_url)
+        scheme, host, port = parts.scheme, parts.hostname, 443
         proxy_url = chan.get(scheme) if isinstance(chan, dict) else None
-        if proxy_url and scheme == "http":
-            target = urllib.parse.urlunsplit(
-                (parts.scheme, parts.netloc, parts.path or "/", parts.query, ""))
-        else:
-            target = (parts.path or "/") + (("?" + parts.query) if parts.query else "")
+        target = parts.path + (("?" + parts.query) if parts.query else "")
+        limit = min(initial_limit, public_response_limit(cur_url))
         key = (proxy_url, scheme, host, port)
 
         conn, reused = _pool_acquire(key, timeout)
@@ -506,7 +522,7 @@ def _pool_get(url, req_headers, chan, timeout, *, cancel_event=None):
             conn.request("GET", target, headers=hdrs)
             _check_cancelled(cancel_event)
             resp = conn.getresponse()
-            body = _cancel_call(_read_bounded, resp, deadline, cancel_event=cancel_event)
+            body = _cancel_call(_read_bounded, resp, deadline, max_bytes=limit, cancel_event=cancel_event)
             _check_cancelled(cancel_event)
         except _STALE_CONN_ERRORS:
             _close_quiet(conn)
@@ -523,7 +539,7 @@ def _pool_get(url, req_headers, chan, timeout, *, cancel_event=None):
                 conn.request("GET", target, headers=hdrs)
                 _check_cancelled(cancel_event)
                 resp = conn.getresponse()
-                body = _cancel_call(_read_bounded, resp, deadline, cancel_event=cancel_event)
+                body = _cancel_call(_read_bounded, resp, deadline, max_bytes=limit, cancel_event=cancel_event)
                 _check_cancelled(cancel_event)
             except Exception:
                 _close_quiet(conn)
@@ -551,24 +567,7 @@ def _pool_get(url, req_headers, chan, timeout, *, cancel_event=None):
                     raise urllib.error.HTTPError(
                         cur_url, resp.status, "Too many redirects",
                         resp.headers, io.BytesIO(body))
-                next_url = urllib.parse.urljoin(cur_url, loc)
-                next_parts = urllib.parse.urlsplit(next_url)
-                next_scheme = (next_parts.scheme or "").lower()
-                if next_scheme not in ("http", "https") or not next_parts.hostname:
-                    raise urllib.error.URLError("unsupported redirect scheme")
-                try:
-                    _ = next_parts.port
-                    diff_origin = (
-                        _StripAuthOnCrossHost._origin(cur_url)
-                        != _StripAuthOnCrossHost._origin(next_url)
-                    )
-                except ValueError as e:
-                    raise urllib.error.URLError(f"invalid redirect port: {next_url}") from e
-                if diff_origin:
-                    for k in list(hdrs.keys()):
-                        if k.lower() in ("authorization", "proxy-authorization", "cookie"):
-                            del hdrs[k]
-                cur_url = next_url
+                cur_url = public_redirect(cur_url, loc)
                 continue
 
         if resp.status >= 400:
@@ -735,7 +734,7 @@ def path_status_text():
     if _PROXY_OVERRIDE == "DIRECT":
         return True, "强制直连（不使用系统代理）"
     if current_proxy():
-        return True, "已检测到系统代理端口可连（网站是否可达见下方实测）"
+        return True, "已读取系统代理配置（未主动探测连接）"
     return True, "未配置系统代理，按系统路由访问"
 
 
@@ -788,6 +787,7 @@ def _channels_for(url, proxy):
 
 def _fetch_channels(url, timeout, retries, headers, channels, host, epoch=None, *, cancel_event=None):
     """按通道顺序抓取；HTTP 业务错误立即抛出，不换通道绕过。"""
+    require_public_url(url)
     last = None
     _keep = None
     use_pool = (
@@ -812,10 +812,7 @@ def _fetch_channels(url, timeout, retries, headers, channels, host, epoch=None, 
             _check_cancelled(cancel_event)
             last_try = last_channel and (i == atts - 1)
             try:
-                req_headers = {"User-Agent": UA}
-                if headers:
-                    for k, v in headers.items():
-                        req_headers[k] = v
+                req_headers = public_headers(UA, headers)
                 if use_pool:
                     data = _cancel_call(_pool_get, url, req_headers, chan, to, cancel_event=cancel_event)
                 else:
@@ -823,7 +820,10 @@ def _fetch_channels(url, timeout, retries, headers, channels, host, epoch=None, 
                     deadline = time.monotonic() + max(float(to) * 2.0, 0.2)
                     _check_cancelled(cancel_event)
                     with _opener_for(chan).open(req, timeout=to) as r:
-                        data = _cancel_call(_read_bounded, r, deadline, cancel_event=cancel_event)
+                        final_url = getattr(r, "geturl", lambda: url)()
+                        public_redirect(url, final_url)
+                        limit = public_response_limit(url)
+                        data = _cancel_call(_read_bounded, r, deadline, max_bytes=limit, cancel_event=cancel_event)
                         _check_cancelled(cancel_event)
                         _capture_rate(r)
                 _check_cancelled(cancel_event)
@@ -865,7 +865,7 @@ def http_get(url, timeout=20, retries=2, headers=None, _dns_retry=3,
              _proxy_retry=1, *, cancel_event=None):
     """抓取 URL 或本地文件路径，支持自动直连/代理学习与瞬态重试。"""
     _check_cancelled(cancel_event)
-    if url and not url.startswith(("http://", "https://")):
+    if is_local_path(url):
         if not os.path.isfile(url):
             raise OSError(f"本地文件不存在: {url}")
         _local_size_guard(url)
@@ -874,6 +874,7 @@ def http_get(url, timeout=20, retries=2, headers=None, _dns_retry=3,
                 return f.read()
             return _read_bounded(f, float("inf"), cancel_event=cancel_event)
 
+    require_public_url(url)
     _sync_override_pool()
     host = host_of(url)
     dns_left = int(_dns_retry)

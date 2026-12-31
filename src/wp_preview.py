@@ -18,6 +18,7 @@ from wp_net import http_get as _default_http_get
 from wp_net import RequestCancelled, log
 from wp_interactive_image import check_cancelled, interactive_download, write_active, check_preview_pixels
 from wp_sources import full_url, load_cached_thumb, _gc_preview_cache
+from wp_provenance import verified_provenance
 from wp_preview_cache import (classify_image_request, local_image_path, lightbox_cache_path,
                               legacy_preview_path, read_active, failure_cooling,
                               mark_preview_failure, clear_preview_failure)
@@ -516,6 +517,9 @@ def open_preview(host, item, download=None):
         iw, ih = cur.get("w") or 0, cur.get("h") or 0
         if iw and ih:
             sub_parts.append(f"{iw} × {ih}")
+        license_name = verified_provenance(cur).get("license_name")
+        if license_name:
+            sub_parts.append(license_name)
         sub_txt = "  ·  ".join(sub_parts) or str(cur.get("sid") or "")
         tk.Label(meta, text=sub_txt, bg="#141414", fg="#8E8C88",
                  font=dyn_font(13), anchor="w").pack(anchor="w", pady=(int(2 * CS * sc_pad), 0))

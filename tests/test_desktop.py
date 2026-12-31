@@ -272,7 +272,7 @@ def test_com_hresult_and_legacy_cleanup():
         D._cleanup_legacy_task()
         check("LEG3 运行中任务先 Stop DISPID 0x11 再 Delete",
               folder.stopped == [0x11] and folder.deleted == [
-                  ("EchoWallpaperStartup", 0)],
+                  (D._LEGACY_TASK_NAME, 0)],
               f"stop={folder.stopped} del={folder.deleted}")
         check("LEG4 COM 成功删除后不跑 schtasks", not schtasks_calls)
 
@@ -681,7 +681,7 @@ def test_tray_status_text():
           and len(tip_on) <= 120, tip_on)
     tip_off = T.tray_tooltip_text({"auto_rotate": False}, now=now)
     check("TS6q 关闭自动换图的 tooltip",
-          tip_off == f"{T.APP_DISPLAY} · 自动换图已关" and len(tip_off) <= 120,
+          tip_off == f"{T.APP_DISPLAY} · 公开版 · 自动换图已关" and len(tip_off) <= 120,
           tip_off)
     check("TS6r 倒计时格式 5390/7200",
           T._fmt_countdown(5390) == "1 小时 29 分钟"
@@ -1131,74 +1131,29 @@ def test_runtime_keys_not_saved():
           ok is True and not leaked, (ok, leaked, sorted(disk)))
 
 
-def test_bing_archive_starts_services_before_block():
-    """Bing 请求阻塞前，轮换/唤醒/守护/主题排期必须已启动，且只启动一次。"""
+def test_public_background_services_once():
+    """Public edition starts rotation/wake/theme services once, without a legacy source job."""
     started = {"rotator": 0, "wake": 0, "guard": 0, "theme": 0}
-    entered = threading.Event()
-    release = threading.Event()
-
     import wallpaper_picker_gui as G
-
     class _Host(G.App):
         def __init__(self):
-            pass
-
+            self._boot_services_started = False
         _minimized_launch = True
-        status_var = type("SV", (), {"set": lambda self, *_a, **_k: None})()
-
-        def rotator(self):
-            started["rotator"] += 1
-
-        def _wake_watch(self):
-            started["wake"] += 1
-
-        def _boot_wallpaper_guard(self):
-            started["guard"] += 1
-
-        def _rearm_theme_watch(self):
-            started["theme"] += 1
-
-        def _ui(self, fn):
-            fn()
-
-    def _block_window(n=8):
-        entered.set()
-        release.wait(5)
-        return []
-
+        def rotator(self): started["rotator"] += 1
+        def _wake_watch(self): started["wake"] += 1
+        def _boot_wallpaper_guard(self): started["guard"] += 1
+        def _rearm_theme_watch(self): started["theme"] += 1
+        def _ui(self, fn): fn()
     host = _Host()
-    orig_on = G._wp_sources.source_on
-    orig_win = G.bing_api_window
-    orig_upd = G.bing_archive_update
-    G._wp_sources.source_on = lambda _p: True
-    G.bing_api_window = _block_window
-    G.bing_archive_update = lambda _recent: (0, 0)
-    worker = threading.Thread(
-        target=lambda: G.App._bing_archive_job(host), daemon=True)
-    try:
-        worker.start()
-        check("BA1 Bing 请求已进入阻塞", entered.wait(2), started)
-        deadline = time.time() + 2
-        while time.time() < deadline and (
-                started["rotator"] < 1 or started["wake"] < 1
-                or started["guard"] < 1 or started["theme"] < 1):
-            time.sleep(0.01)
-        check("BA2 Bing 阻塞前独立服务已启动",
-              started == {"rotator": 1, "wake": 1, "guard": 1, "theme": 1},
-              started)
-        check("BA3 断言时 Bing 仍在阻塞", not release.is_set())
-        release.set()
-        worker.join(2)
-        G.App._bing_archive_job(host)
-        time.sleep(0.05)
-        check("BA4 再次进入归档任务不重复启动服务",
-              started == {"rotator": 1, "wake": 1, "guard": 1, "theme": 1},
-              started)
-    finally:
-        release.set()
-        G._wp_sources.source_on = orig_on
-        G.bing_api_window = orig_win
-        G.bing_archive_update = orig_upd
+    check("BA1 No legacy archive background entry point", not hasattr(G.App, "_bing_archive_job"))
+    check("BA2 Public startup task names don't collide", D._LEGACY_TASK_NAME != "EchoWallpaperStartup" and C.APP_NAME == "YonderlightPublic")
+    G.App._start_background_services(host)
+    deadline = time.time() + 2
+    while time.time() < deadline and sum(started.values()) < 4: time.sleep(0.01)
+    check("BA3 Public independent background services all start", started == {"rotator": 1, "wake": 1, "guard": 1, "theme": 1}, started)
+    G.App._start_background_services(host)
+    time.sleep(0.05)
+    check("BA4 Background services start only once", started == {"rotator": 1, "wake": 1, "guard": 1, "theme": 1}, started)
 
 
 def test_repair_callback_boundary():
@@ -1221,7 +1176,7 @@ def main():
     test_autostart_cmd_and_registry()
     test_com_hresult_and_legacy_cleanup()
     test_single_instance_and_wake_file()
-    test_bing_archive_starts_services_before_block()
+    test_public_background_services_once()
     test_wake_watch()
     test_boot_guard()
     test_tray_status_text()

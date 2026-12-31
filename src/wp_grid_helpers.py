@@ -5,8 +5,9 @@ import threading
 import tkinter as tk
 
 from wp_const import CS
-from wp_i18n import t
+from wp_i18n import t, display_source_name
 from wp_net import log
+from wp_provenance import verified_provenance
 from wp_render import card_hover_hitboxes
 from wp_sources import SRC_NAMES, open_source_page, source_page_url
 import wp_theme as _wp_theme
@@ -178,7 +179,7 @@ def render_empty_state(parent, icon, title, sub, actions=()):
 
 def _src_display_name(key):
     name = SRC_NAMES.get(key, key)
-    return t("本地", "Local") if name == "本地" else name
+    return display_source_name(name)
 
 
 def resolve_empty_state_spec(app):
@@ -353,6 +354,16 @@ def show_card_context_menu(app, event, item, copy_link_fn):
         lbl = (t("打开来源页 ↗", "Open Source Page ↗")
                if page.startswith("http") else t("打开本地文件目录", "Open Local Folder"))
         m.add_command(label=lbl, command=lambda: open_source_page(page))
+    credit = verified_provenance(item).get("source_credit")
+    if credit and page:
+        def copy_credit():
+            try:
+                app.root.clipboard_clear()
+                app.root.clipboard_append(credit)
+                app.status_var.set(t("已复制作者署名与许可", "Attribution and license copied"))
+            except tk.TclError:
+                pass
+        m.add_command(label=t("复制作者署名与许可", "Copy attribution and license"), command=copy_credit)
     full = item.get("full") or ""
     if full:
         m.add_command(label=t("复制图片链接", "Copy Image Link"),

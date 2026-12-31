@@ -8,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import patch
 from PIL import Image
+from public_media_fixture import item
 
 with tempfile.TemporaryDirectory(prefix="wp_source_scope_") as td:
     os.environ["WP_DATA_DIR"] = os.environ["APPDATA"] = td
@@ -27,14 +28,14 @@ with tempfile.TemporaryDirectory(prefix="wp_source_scope_") as td:
     exif[274] = 6
     Image.new("RGB", (80, 40), (10, 210, 10)).save(local, "JPEG", exif=exif)
     data = local.read_bytes()
-    remote = {"sid":"n_py5wlZTI2c","full":"https://example.invalid/photo","thumb":"https://example.invalid/thumb","desc":"A beautiful photograph"}
+    remote = item("PublicSource")
     mapped = dict(remote, local_path=str(local), _offline=True, _local_sid="l123")
     missing = dict(remote, _offline=True)
     assert cache.classify_image_request({"sid":"n123"},"") == "invalid_remote"
     assert apply.resolve_download_url(mapped, 80, 40) == str(local)
     assert apply.resolve_download_url(missing, 80, 40) == ""
-    assert sources.source_page_url(mapped) == str(local)
-    assert sources.source_page_url(missing) == ""
+    assert sources.source_page_url({"sid":"l123", "full":str(local)}) == str(local)
+    assert sources.source_page_url({"sid":"n_legacy", "full":"https://example.invalid/photo"}) == ""
     with patch.object(lib,"http_get",side_effect=AssertionError("offline requested remote")) as fetch:
         try:
             lib._read_item_bytes(missing)
@@ -44,14 +45,15 @@ with tempfile.TemporaryDirectory(prefix="wp_source_scope_") as td:
             raise AssertionError("missing local was accepted")
         assert not fetch.called
     remote_fav = dict(remote, _src="fav", _offline=False)
-    assert caption.public_page(remote_fav) == "https://unsplash.com/photos/_py5wlZTI2c"
+    assert sources.source_page_url(remote_fav) == remote["source_page"]
+    assert not caption.public_page(remote_fav)  # no legacy provider caption lookup
     assert apply.resolve_download_url(remote_fav, 80, 40) == remote["full"]
     with patch.object(lib,"http_get",return_value=data) as fetch:
         assert lib._read_item_bytes(remote_fav) == data and fetch.call_args.args == (remote["full"],)
     assert not caption.public_page(missing)
     with patch.object(wp_i18n, "_ensure_caption_pool", side_effect=AssertionError("offline translation")):
         assert not wp_i18n.resolve_item_caption_async(missing, lambda *_:None, lang="zh")
-    print("PASS offline markers block apply, pin, source page, translation and caption lookup")
+    print("PASS missing local apply/pin blocked; verified Commons page only; legacy URL and offline caption/translation blocked")
 
     assert decode_rgb(data, threading.Event(), orient=True).size == (40,80)
     assert preview._decode_hi(data, 100, 100, orient=True).size == (40,80)

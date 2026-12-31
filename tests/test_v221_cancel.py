@@ -18,7 +18,7 @@ class Resp:
     status=200
     reason="ok"
     will_close=False
-    url="https://fixture.invalid/photo"
+    url="https://upload.wikimedia.org/wikipedia/commons/a/ab/CancellationFixture.jpg"
     headers={"x-ratelimit-limit":"100","x-ratelimit-remaining":"80"}
     def __init__(self,event=None,cancel_at=None,blocks=5):
         self.event=event
@@ -65,7 +65,7 @@ def expect_cancel(N,fn):
 
 def main(td):
     import wp_net as N
-    url="https://fixture.invalid/photo"
+    url="https://upload.wikimedia.org/wikipedia/commons/a/ab/CancellationFixture.jpg"
     old_learn=N._POLICY
     # Strong guard; all remote calls must terminate through explicit fakes.
     with patch.object(socket,"create_connection",side_effect=AssertionError("real network disallowed")), \
@@ -130,7 +130,7 @@ def _run(N,url,td,old_learn):
          patch.object(N,"_pool_release") as release,patch.object(N._POLICY,"learn_direct_ok") as learn:
         result=N.http_get(url,cancel_event=ev)
         assert result==b"x"*32 and release.call_count==1 and learn.call_count==1
-        assert N.RATE_LIMITS["fixture.invalid"]["remaining"]==80
+        assert N.RATE_LIMITS["upload.wikimedia.org"]["remaining"]==80
     print("PASS unset token complete body is returned and ordinary success state retained")
 
     # Fallback urllib uses response context manager, releasing body on cancellation.
@@ -141,7 +141,7 @@ def _run(N,url,td,old_learn):
     before=dict(N.RATE_LIMITS)
     with patch.object(N,"_opener_for",return_value=opener), \
          patch.object(N._POLICY,"learn_direct_ok") as learn,patch.object(N,"_pool_get") as pooled:
-        expect_cancel(N,lambda:N._fetch_channels(url,2,2,None,[None],"fixture.invalid",cancel_event=ev))
+        expect_cancel(N,lambda:N._fetch_channels(url,2,2,None,[None],"upload.wikimedia.org",cancel_event=ev))
         assert r.closed and r.read_count==2 and not pooled.called and not learn.called
         assert N.RATE_LIMITS==before
     print("PASS urllib fallback context exits, no partial quota")
@@ -156,7 +156,7 @@ def _run(N,url,td,old_learn):
     opener.open.side_effect=fake_http_error
     before=dict(N.RATE_LIMITS)
     with patch.object(N,"_opener_for",return_value=opener),patch.object(N._POLICY,"learn_direct_ok") as learn:
-        expect_cancel(N,lambda:N._fetch_channels(url,2,2,None,[None],"fixture.invalid",cancel_event=ev))
+        expect_cancel(N,lambda:N._fetch_channels(url,2,2,None,[None],"upload.wikimedia.org",cancel_event=ev))
         assert fp.closed and N.RATE_LIMITS==before and not learn.called
     print("PASS cancelled HTTPError never publishes misleading rate/route state")
 
@@ -174,7 +174,7 @@ def _run(N,url,td,old_learn):
     worker.start()
     t=time.monotonic()
     with patch.object(N,"_pool_get",side_effect=fake_fail) as fetch:
-        expect_cancel(N,lambda:N._fetch_channels(url,2,5,None,[None],"fixture.invalid",cancel_event=ev))
+        expect_cancel(N,lambda:N._fetch_channels(url,2,5,None,[None],"upload.wikimedia.org",cancel_event=ev))
         assert fetch.call_count==1
     worker.join(2)
     assert time.monotonic()-t<.9

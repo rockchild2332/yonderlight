@@ -2,15 +2,16 @@
 """常量、跨平台路径、原子写与 DPI/字体基础定义（仅依赖标准库）。"""
 import contextlib, ctypes, os, re, sys, threading
 
-APP_VERSION = "2.20.6"
+APP_VERSION = "2.20.7"
 APP_AUTHOR = "Echo"
 APP_WORDMARK = "YONDERLIGHT"
 APP_NAME_ZH = "彼方"
 APP_DISPLAY = "Yonderlight · 彼方"
 APP_CREDIT = "DESIGNED BY ECHO"
-APP_USER_MODEL_ID = "Echo.Yonderlight"
+APP_USER_MODEL_ID = "Echo.Yonderlight.Public"
 IS_FROZEN = getattr(sys, "frozen", False)
-APP_NAME = "WallpaperPicker"
+APP_NAME = "YonderlightPublic"
+PUBLIC_EDITION = True
 
 # 全项目唯一的平台判定源
 IS_WIN = sys.platform.startswith("win")
@@ -29,14 +30,13 @@ if IS_MAC:
         os.path.expanduser("~"), "Library", "Application Support", APP_NAME)
 elif IS_FROZEN:
     _BASE_DIR = os.path.dirname(sys.executable)
-    _DATA_DIR_FALLBACK = os.path.join(_BASE_DIR, "data")
+    _DATA_DIR_FALLBACK = os.path.join(_BASE_DIR, "public_data")
 else:
     _BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-    _DATA_DIR_FALLBACK = os.path.join(_BASE_DIR, "data")
+    _DATA_DIR_FALLBACK = os.path.join(_BASE_DIR, "public_data")
 
 DATA_DIR = os.environ.get("WP_DATA_DIR") or _DATA_DIR_FALLBACK
-LEGACY_DATA_DIR = (os.path.join(os.environ.get("APPDATA", ""), APP_NAME)
-                   if IS_WIN else "")
+LEGACY_DATA_DIR = ""
 _ICO_DIRS = (getattr(sys, "_MEIPASS", ""),
              globals().get("_BASE_DIR", os.path.dirname(os.path.abspath(__file__))))
 ICO_FILE = next((os.path.join(d, "app.ico") for d in _ICO_DIRS
@@ -78,55 +78,8 @@ def atomic_write(path, mode="wb", *, before_replace=None, **kw):
 
 
 def _migrate_legacy_data():
-    """仅显式批准时复制旧版资料；便携试用默认不动 APPDATA。"""
-    if os.environ.get("WP_DATA_DIR") or os.environ.get("WP_IMPORT_LEGACY") != "1":
-        return
-    import shutil
-
-    def linked(path):
-        return os.path.islink(path) or getattr(os.path, "isjunction", lambda _: False)(path)
-
-    def copy_new(src, dst):
-        if linked(src) or linked(dst) or not os.path.isfile(src) or os.path.exists(dst):
-            return
-        created = False
-        try:
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            with open(src, "rb") as inp, open(dst, "xb") as out:
-                created = True
-                shutil.copyfileobj(inp, out)
-        except OSError:
-            if created:
-                try:
-                    os.remove(dst)
-                except OSError:
-                    pass
-
-    try:
-        if not os.path.isabs(LEGACY_DATA_DIR) or not os.path.isdir(LEGACY_DATA_DIR) or linked(LEGACY_DATA_DIR):
-            return
-        state_names = ("settings.json", "settings.json.bak", "library_state.json", "library_state.json.bak")
-        empty_state = not any(os.path.lexists(os.path.join(DATA_DIR, name)) for name in state_names)
-        names = (state_names if empty_state else ()) + ("picsum_catalog.json", "thumbs", "wallpapers")
-        for name in names:
-            src = os.path.join(LEGACY_DATA_DIR, name)
-            dst = os.path.join(DATA_DIR, name)
-            if linked(src) or linked(dst):
-                continue
-            if os.path.isdir(src):
-                for cur, dirs, files in os.walk(src, followlinks=False):
-                    dirs[:] = [d for d in dirs if not linked(os.path.join(cur, d))]
-                    rel = os.path.relpath(cur, src)
-                    target = os.path.join(dst, rel)
-                    if linked(target):
-                        dirs[:] = []
-                        continue
-                    for name in files:
-                        copy_new(os.path.join(cur, name), os.path.join(target, name))
-            else:
-                copy_new(src, dst)
-    except OSError:
-        pass
+    """Public edition never reads or migrates personal-edition data."""
+    return None
 
 
 _migrate_legacy_data()
@@ -145,9 +98,7 @@ def check_wall_dir(d):
         return False
 
 
-UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15"
-      if IS_MAC else
-      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) WallpaperPicker/1.0")
+UA = f"Yonderlight/{APP_VERSION} (Wikimedia Commons wallpaper viewer; https://github.com/rockchild2332/yonderlight)"
 
 user32 = ctypes.windll.user32 if IS_WIN else None
 

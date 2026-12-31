@@ -33,51 +33,20 @@ P = {"sid": "n_py5wlZTI2c", "full": "https://fixture.invalid/art.jpg"}
 
 
 class Caption230(unittest.TestCase):
-    def test_transport_failure_is_short_and_not_saved(self):
-        now, calls = [10000], []
-        path = Path(_TD.name) / "retry-test.json"
-        # Old empty record may mean disconnected transport, not no photographer text.
-        path.write_text(json.dumps({U: [now[0] + 3600, ""]}), encoding="utf8")
+    def test_public_caption_transport_never_requests_legacy(self):
+        path = Path(_TD.name) / "legacy-caption.json"
+        path.write_text(json.dumps({U: [999999, T]}), encoding="utf8")
         before = path.read_bytes()
-        def fetch(page):
-            calls.append(page)
-            if len(calls) == 1:
-                raise urllib.error.URLError("simulated offline")
-            return T
-        resolver = cs.Resolver(path, fetch, lambda: now[0])
+        resolver = cs.Resolver(path, lambda *_: self.fail("legacy fetch attempted"), lambda: 10000)
         self.assertEqual(resolver.lookup(U), "")
-        self.assertEqual(calls, [U])
-        self.assertEqual(path.read_bytes(), before)
-        now[0] += 30
-        self.assertEqual(resolver.lookup(U), "")
-        self.assertEqual(calls, [U])
-        now[0] += 31
-        self.assertEqual(resolver.lookup(U), T)
-        self.assertEqual(calls, [U, U])
-        self.assertEqual(json.loads(path.read_text(encoding="utf8"))[U][1], T)
-
-    def test_authoritative_empty_and_429_backoff(self):
-        now, calls = [10000], []
-        path = Path(_TD.name) / "authoritative.json"
-        def fetch(page):
-            calls.append(page)
-            if page == U:
-                raise urllib.error.HTTPError(page, 404, "absent", Message(), io.BytesIO())
-            h = Message()
-            h["Retry-After"] = "7200"
-            raise urllib.error.HTTPError(page, 429, "busy", h, io.BytesIO())
-        resolver = cs.Resolver(path, fetch, lambda: now[0])
-        self.assertEqual(resolver.lookup(U), "")
-        self.assertEqual(json.loads(path.read_text(encoding="utf8"))[U][2], "empty")
-        cached = cs.Resolver(path, lambda k:self.fail("authoritative cache miss"), lambda: now[0])
-        self.assertEqual(cached.lookup(U), "")
-        before = path.read_bytes()
-        now[0] += 3
         self.assertEqual(resolver.lookup(V), "")
         self.assertEqual(path.read_bytes(), before)
-        now[0] += 3601
+
+    def test_public_caption_transport_never_creates_legacy_cache(self):
+        path = Path(_TD.name) / "unused-caption.json"
+        resolver = cs.Resolver(path, lambda *_: self.fail("external fetch attempted"))
         self.assertEqual(resolver.lookup(U), "")
-        self.assertEqual(calls, [U, V])
+        self.assertFalse(path.exists())
 
     def test_compat_does_not_schedule_dormant_tick(self):
         cancelled = []

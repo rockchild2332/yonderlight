@@ -23,6 +23,7 @@ from wp_library import (
     tags_of,
 )
 from wp_net import log
+from wp_provenance import verified_provenance, valid_fingerprint
 from wp_settings import is_valid_fav_sid, normalize_settings
 
 _RE_SRC_SID = re.compile(
@@ -84,8 +85,7 @@ def dedup_key(item, source_sid_fn=None):
     fid = str(item.get("sid") or "")
     if item.get("_src") == "mine" and fid.startswith("l"):
         stem = _RE_MON_SUFFIX.sub("", item.get("_stem") or item.get("label") or "")
-        src_fn = source_sid_fn or source_sid_from_stem
-        keyed = src_fn(stem) if callable(src_fn) else ""
+        keyed = verified_provenance(item).get("commons_sid", "")
         if keyed:
             return keyed
         return "file:" + os.path.join(os.path.dirname(str(item.get("full") or "")), stem)
@@ -139,7 +139,7 @@ def build_identity_index(st, mine=None):
         if not isinstance(it, dict):
             continue
         sid = str(it.get("sid") or "")
-        target = source_sid_from_stem(it.get("_stem") or it.get("full") or "") or sid
+        target = verified_provenance(it).get("commons_sid") or sid
         link(sid, target)
         prev = preferred.get(target)
         stem = str(it.get("_stem") or "")
@@ -151,9 +151,7 @@ def build_identity_index(st, mine=None):
         if not isinstance(sid, str) or not sid:
             continue
         meta = meta_of(st, sid)
-        src = sid if not sid.startswith("l") else (
-            source_sid_from_stem(meta.get("full") or "")
-            or source_sid_from_stem(meta.get("wall") or ""))
+        src = sid if not sid.startswith("l") else verified_provenance({"sid": sid, **meta}).get("commons_sid")
         target = src or canon.get(sid) or sid
         link(sid, target)
         if src:
@@ -166,7 +164,7 @@ def canonical_sid(item, index):
     mapped = (index or {}).get("canon", {}).get(sid)
     if mapped:
         return mapped
-    return source_sid_from_stem((item or {}).get("_stem") or (item or {}).get("full") or "") or sid
+    return verified_provenance(item).get("commons_sid") or sid
 
 
 def stamp_identity(item, index, fav_set=None):
@@ -245,9 +243,13 @@ def gallery_display_items(st, mine, tag=""):
     for fav in favs:
         pref = index["mine"].get(fav.get("sid"))
         full = str(fav.get("full") or "")
-        if pref and (not full or full.startswith(("http://", "https://"))):
+        if pref and not fav.get("_invalid_offline") and (not full or full.startswith(("http://", "https://"))):
             fav["full"] = pref.get("full") or full
             fav["thumb"] = pref.get("thumb") or pref.get("full") or fav.get("thumb")
+            fav.update(verified_provenance(pref))
+            if valid_fingerprint(pref.get("_provenance_fingerprint")):
+                fav["_provenance_fingerprint"] = pref["_provenance_fingerprint"]
+            fav["_offline"] = True
         fav["_fav"] = True
     return filter_items(merge_gallery_items(favs, mine_bound), st, tag=tag or "")
 
@@ -638,6 +640,12 @@ def apply_pin_result(st, sid, saved_file):
     entry = meta.get(sid)
     if not isinstance(entry, dict):
         entry = meta[sid] = {}
-    entry["saved_file"] = saved_file
+    entry["saved_file"] = str(saved_file)
+    proof = verified_provenance(getattr(saved_file, "provenance", None))
+    fp = valid_fingerprint(getattr(saved_file, "fingerprint", None))
+    entry.pop("favorite_fingerprint", None)
+    if proof and fp:
+        entry.update(proof)
+        entry["favorite_fingerprint"] = fp
     normalize_settings(st, raw=st)
     return True

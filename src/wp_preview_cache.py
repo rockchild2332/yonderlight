@@ -10,6 +10,7 @@ import time
 from urllib.parse import urlsplit, urlunsplit
 
 from wp_net import RequestCancelled
+from wp_provenance import verified_asset
 
 _SID = re.compile(r"[a-z][A-Za-z0-9_.-]{0,63}\Z", re.ASCII)
 _CACHE_NAME = re.compile(r"([a-z][A-Za-z0-9_.-]{0,63})@(1920|(?:lb|hero)-[0-9a-f]{16})\.jpg\Z", re.ASCII)
@@ -38,6 +39,7 @@ def _local_path_text(value):
         return ""
     text = os.fspath(value)
     if (not isinstance(text, str) or not text.strip() or "\x00" in text
+            or text.startswith(("\\\\", "//"))
             or "://" in text or text.lower().startswith(("http:", "https:", "file:"))):
         return ""
     return text
@@ -67,7 +69,7 @@ def classify_image_request(item, url):
         or item.get("_src") == "mine" or (isinstance(sid, str) and sid.startswith("l"))
     )
     if _remote_url(url):
-        return "missing_local" if marked_local else "remote"
+        return "missing_local" if marked_local else ("remote" if verified_asset(item, url) else "invalid_remote")
     return "missing_local" if marked_local else "invalid_remote"
 
 def _valid_sid(sid):

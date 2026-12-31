@@ -38,9 +38,7 @@ def wait(pred, timeout=4):
     return bool(pred())
 
 
-def item(name):
-    return {"sid": name, "full": "https://example.invalid/"+name+"-hd",
-            "thumb": "https://example.invalid/"+name+"-thumb"}
+from public_media_fixture import item
 
 
 class Widget:
@@ -134,7 +132,7 @@ def test_preview_switch_close_and_legacy_injection():
     items = [item(name) for name in names]
     pool = LatestJobPool(2)
     def path(cur, url=None):
-        sid = cur["sid"] if isinstance(cur, dict) else cur
+        sid = cur["sid"] if isinstance(cur, dict) else item(cur)["sid"]
         return str(ROOT/(sid+".jpg"))
     Path(path("pv-c")).write_bytes(b"bad same-photo cache")
     def toplevel(*a, **k):
@@ -142,7 +140,7 @@ def test_preview_switch_close_and_legacy_injection():
         windows.append(widget)
         return widget
     def download(url, timeout, *, cancel_event=None):
-        name = url.rsplit("/",1)[1].removesuffix("-hd")
+        name = url.rsplit("/",1)[1].removesuffix(".jpg")
         assert cancel_event is not None
         events[name] = cancel_event
         if name in ("pv-a","pv-b","pv-d"):
@@ -249,15 +247,16 @@ def test_hero_switch_resize_reset_and_cache():
     ctrl._transition_ambient=lambda *a:None
     ctrl._present_main=lambda *a,**kw:None
     ctrl._position_art_caption=lambda:None
-    def tpath(sid): return str(ROOT/(sid+"-thumb.jpg"))
-    def hpath(sid): return str(ROOT/(sid+"-hi.jpg"))
+    def tpath(sid): return str(ROOT/((item(sid)["sid"] if not sid.startswith("w") else sid)+"-thumb.jpg"))
+    def hpath(sid): return str(ROOT/((item(sid)["sid"] if not sid.startswith("w") else sid)+"-hi.jpg"))
     def cached(sid):
         p=Path(tpath(sid))
         return p.read_bytes() if p.is_file() else None
     Path(tpath("v-c")).write_bytes(b"broken thumbnail")
     Path(hpath("v-c")).write_bytes(b"broken preview")
     def download(url, timeout, retries, *, cancel_event=None):
-        key=url.rsplit("/",1)[1]
+        filename=url.rsplit("/",1)[1].removesuffix(".jpg")
+        key=filename.removeprefix("640px-")+("-thumb" if filename.startswith("640px-") else "-hd")
         assert cancel_event is not None
         events[key]=cancel_event
         if key in ("v-a-thumb","v-b-thumb","v-d-thumb","v-e-thumb","v-f-thumb"):
@@ -334,9 +333,9 @@ def test_hero_current_failure_and_valid_thumb():
     def broken(url, timeout, retries, *, cancel_event=None):
         assert cancel_event is not None
         raise OSError("offline")
-    def tpath(sid):return str(ROOT/(sid+"-thumb.jpg"))
+    def tpath(sid):return str(ROOT/((item(sid)["sid"] if not sid.startswith("w") else sid)+"-thumb.jpg"))
     Path(tpath("valid-thumb")).write_bytes(JPEG)
-    def hpath(sid):return str(ROOT/(sid+"-hi.jpg"))
+    def hpath(sid):return str(ROOT/((item(sid)["sid"] if not sid.startswith("w") else sid)+"-hi.jpg"))
     with patch.multiple(hero,http_get=broken,_default_http_get=broken,
                          thumb_path=tpath,_preview_cache_path=lambda item,url,cap:hpath(item['sid']),log=lambda *a:None):
         cur=item("all-fail");ctrl._items=[cur];ctrl._idx=0
@@ -346,11 +345,11 @@ def test_hero_current_failure_and_valid_thumb():
         assert len(placeholders)==1 and ("加载失败" in placeholders[0] or "failed to load" in placeholders[0])
         cur=item("valid-thumb");ctrl._items=[cur];ctrl._idx=0
         ctrl._load_main_artwork(cur)
-        assert ctrl._display_sid=="valid-thumb" and presented==["valid-thumb"]
+        assert ctrl._display_sid==cur["sid"] and presented==[cur["sid"]]
         root.run_one()
         assert wait(lambda:len(callbacks)==1 and ctrl._main_jobs.stats()["active"]==0)
         callbacks.pop(0)()
-        assert len(placeholders)==1 and ctrl._display_sid=="valid-thumb"
+        assert len(placeholders)==1 and ctrl._display_sid==cur["sid"]
     print("PASS current hero all-failed reaches terminal state, valid thumbnail never overwritten")
 
 

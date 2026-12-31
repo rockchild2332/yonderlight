@@ -216,10 +216,8 @@ def _build_parchment_search_status(host, pal):
             key = getattr(host, "_src_filter", "all")
             raw = _wp_sources.SRC_NAMES.get(key, "")
             source = display_source_name(raw)
-            names = {"多源融合", "Multi-source", "Curated mix"} if key == "all" else ({raw, source} if key in ("b", "p", "k", "l", "x", "n") else set())
-            if key == "k":
-                names.add("天镜")
-            match = re.fullmatch(r"(.+) · ([0-9]+) (?:张|items)", message)
+            names = {"多源融合", "Multi-source", "Curated mix"} if key == "all" else ({raw, source, "维基共享资源"} if key == "w" else ({raw, source} if key == "l" else set()))
+            match = re.fullmatch(r"(.+) · ([0-9]+) (?:张|items|images)", message)
             if not getattr(host, "_searching", False) and match and match[1] in names:
                 name = t("多源融合", "Curated mix") if key == "all" else source
                 count = t("{n} 张", "{n} items", n=match[2])
@@ -261,7 +259,7 @@ def build_chrome_and_gallery(host):
     host._vinyl_ambient_bg_widgets = []
     host._vinyl_nav_tabs = []
     host._search_row = host._search_icon_lbl = host._search_clear_btn = host._search_underline = None
-    host._paint_search_icon = host._paint_search_clear = None
+    host._paint_search_icon = host._paint_search_clear = host._paint_search_author = None
     host.sidebar = None
     sc0 = current_win_scale()
 
@@ -281,6 +279,7 @@ def build_chrome_and_gallery(host):
         b2.pack(side="left")
         b3 = tk.Label(brand, text=APP_NAME_ZH, bg=pal.win_bg, fg=pal.ink, font=dyn_font(13))
         b3.pack(side="left")
+        tk.Label(brand, text=t("公开版", "PUBLIC"), bg=pal.win_bg, fg=pal.muted, font=dyn_font(9)).pack(side="left", padx=(int(8 * CS), 0))
 
         # 右侧窗口三键 + 动作微图标 + 清晰「搜索」触发态
         host._tb_icon_btns.extend(_build_win_controls(tb, host, pal))
@@ -349,7 +348,7 @@ def build_chrome_and_gallery(host):
         host.titlebar = tb
 
         # 羊皮纸保持安静的品牌铭牌；非 mix 页的返回按钮独立呈现。
-        tk.Label(tb, text=f"{APP_WORDMARK} · {APP_NAME_ZH}", bg=pal.win_bg,
+        tk.Label(tb, text=f"{APP_WORDMARK} · {APP_NAME_ZH}  |  {t('公开版', 'PUBLIC')}", bg=pal.win_bg,
                  fg=pal.muted, font=dyn_font(11)).pack(side="left", padx=(int(24 * CS), 0))
 
         # 左侧轻巧返回按钮（非 mix 页显示），显式标记 _no_drag 防止被顶栏拖拽覆盖
@@ -600,7 +599,7 @@ def build_chrome_and_gallery(host):
                     trig.rescale(sc)
             except tk.TclError:
                 pass
-        for fn_name in ("_paint_search_icon", "_paint_search_clear"):
+        for fn_name in ("_paint_search_icon", "_paint_search_clear", "_paint_search_author"):
             fn = getattr(host, fn_name, None)
             if callable(fn):
                 fn(scale=sc)

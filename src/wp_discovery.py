@@ -3,8 +3,7 @@
 import os
 
 import wp_sources as S
-import wp_source_pexels  # noqa: F401
-import wp_source_unsplash  # noqa: F401
+from wp_i18n import t
 
 
 def snapshot_load_req(state):
@@ -48,7 +47,7 @@ def load_req_ok(req, current):
 
 
 def visible_items(items):
-    return S.drop_hidden_items(items)
+    return S.drop_hidden_items(it for it in (items or []) if S.public_item_allowed(it))
 
 
 def dedupe_items(items):
@@ -69,170 +68,85 @@ def merge_append(base, extra):
 
 
 def sky_slow_available(default_weight=36):
-    return (S.source_on("k") and S.source_weight("k", default_weight) > 0
-            and not S._sk_cooling())
+    return False
 
 
 def key_search_sources(default_n=24):
-    """返回普通搜索可用的 (源, 权重) 列表。"""
-    out = []
-    for s in S.enabled_sources():
-        if not (s.get("needs_key") and s.get("search_fn")):
-            continue
-        w = S.source_weight(s["prefix"], default_n)
-        if w > 0:
-            out.append((s, w))
-    return out
+    return []
 
 
 def ordinary_search_needs_english():
-    return S.ordinary_search_needs_english()
+    return False
+
+
+def _unavailable():
+    return t("Wikimedia Commons 图源已关闭或权重为零，请检查设置。", "Wikimedia Commons is disabled or has zero weight. Check Settings.")
+
+
+def _empty_search(q):
+    return t(f"「{q}」暂无符合授权条件的图片，请换个搜索词或稍后重试。", f"No eligible images for ‘{q}’. Try another term or retry later.")
 
 
 def fetch_ordinary_search(q, page=1, translate_api=None):
-    """普通搜索：Bing 本地归档 + 已启用 KEY 源（共享翻译缓存）。"""
+    """Use the user query with Commons, without a translation service."""
     q = (q or "").strip()
-    page = int(page or 1)
-    if not S.search_sources_available():
-        return {
-            "ok": False,
-            "items": [],
-            "srcs": [],
-            "search_src": "空",
-            "en_q": q,
-            "hint": "",
-            "need_en": False,
-            "empty_status": "当前没有可用于搜索的图源，请到「设置 → 图源」打开 Bing 或配置其他搜索源",
-            "bing_count": 0,
-        }
-    bing_on = S.source_on("b") and S.source_weight("b", 36) > 0
-    bing_all = S.bing_search_items(q) if bing_on else []
-    bing_hits = bing_all[(page - 1) * 36: page * 36]
-    need_en = ordinary_search_needs_english()
-    en_q = S._theme_en_query(q, translate_api=translate_api) if need_en else q
-    hint = (f"→英译「{en_q}」"
-            if need_en and en_q != (q or "landscape scenery")
-            and not en_q.startswith("wallpaper ") else "")
-    items = list(bing_hits)
-    srcs = ["Bing 归档"] if bing_hits else []
-    if need_en:
-        for s, w in key_search_sources():
-            _r = S.source_search(s["prefix"], en_q, n=w, page=page)
-            if _r:
-                items += _r
-                srcs.append(S.SRC_NAMES.get(s["prefix"], s["prefix"]))
-    items = dedupe_items(items)
-    return {
-        "ok": True,
-        "items": items,
-        "srcs": srcs,
-        "search_src": " + ".join(srcs) if srcs else "空",
-        "en_q": en_q,
-        "hint": hint,
-        "need_en": need_en,
-        "empty_status": f"「{q}」暂无结果，换个词或点「换一批」",
-        "bing_count": len(bing_hits),
-    }
+    available = S.search_sources_available()
+    items = dedupe_items(S.source_search("w", q, n=S.source_weight("w", 36), page=page)) if available else []
+    srcs = ["Wikimedia Commons"] if items else []
+    return {"ok": available, "items": items, "srcs": srcs,
+            "search_src": " + ".join(srcs) if srcs else t("空", "Empty"), "en_q": q,
+            "hint": "", "need_en": False, "empty_status": _empty_search(q) if available else _unavailable(),
+            "bing_count": 0}
 
 
 def fetch_theme_fast(q, page=1):
-    """主题首屏快源取数，并返回是否需要异步补全慢源。"""
-    items, src_note = S.theme_search_items(q, page=page, include_slow=False)
-    items = dedupe_items(items)
-    slow = sky_slow_available()
-    return {
-        "items": items,
-        "src_note": src_note,
-        "search_src": f"主题池 · {src_note}",
-        "sky_slow": slow,
-        "wait_slow": (not items) and slow,
-        "empty_status": f"「{q}」暂无更多结果，换个主题或词试试",
-    }
+    items, note = S.theme_search_items(q, page=page, include_slow=False)
+    return {"items": dedupe_items(items), "src_note": note,
+            "search_src": t(f"主题池 · {note}", f"Theme · {note}"),
+            "sky_slow": False, "wait_slow": False,
+            "empty_status": _empty_search(q) if S.search_sources_available() else _unavailable()}
 
 
 def fetch_theme_slow(q, page=1):
-    en_q = S._theme_en_query(q)
-    items, note = S.theme_slow_search(en_q, page=page)
-    return {"items": dedupe_items(items), "note": note or ""}
+    return {"items": [], "note": ""}
 
 
-def fetch_mix_browse(seen=None):
-    """「全部」融合浏览，快源全空时允许 SkyPixel 单独出图。"""
-    if not S.mix_browse_available():
-        return {
-            "items": [],
-            "sky_primary": False,
-            "append_sky": False,
-            "empty_status": "当前没有可用的图源，请到「设置 → 图源」打开至少一个图源",
-            "no_source": True,
-        }
-    items = dedupe_items(S.mixed_pool(exclude=seen))
-    sky_primary = False
-    if (not items and S.source_on("k") and S.source_weight("k", 10) > 0
-            and not S._sk_cooling()):
-        items = dedupe_items(S.skypixel_random_items(
-            S.source_weight("k", 24), exclude=seen))
-        sky_primary = True
-    append_sky = (not sky_primary and S.source_on("k")
-                  and S.source_weight("k", 10) > 0
-                  and not S._sk_cooling())
-    empty_status = ("当前没有可用的图源，请到「设置 → 图源」打开至少一个图源"
-                    if not S.mix_browse_available()
-                    else "加载失败：所有图源都没能取到图，请检查网络或点「换一批」")
-    return {
-        "items": items,
-        "sky_primary": sky_primary,
-        "append_sky": append_sky,
-        "empty_status": empty_status,
-        "no_source": False,
-    }
+def fetch_mix_browse(seen=None, local_dir=""):
+    available = S.mix_browse_available()
+    items = dedupe_items(S.mixed_pool(exclude=seen)) if available else []
+    local_ready = bool(local_dir and os.path.isdir(local_dir) and S.source_on("l"))
+    if not items and local_ready:
+        items = dedupe_items(S.local_scan(local_dir, exclude=seen, n=36))
+    return {"items": items, "sky_primary": False, "append_sky": False,
+            "no_source": not (available or local_ready),
+            "empty_status": t("未取得符合授权条件的图片，请检查网络或稍后重试；也可浏览本地图库。", "No eligible images retrieved. Check the network, try again later, or browse your local library.") if available else _unavailable()}
 
 
 def fetch_single_source(key, seen=None, local_dir=""):
-    """单源主动浏览。"""
     name = S.SRC_NAMES.get(key, key)
+    if key == "l":
+        name = t("本地", "Local")
     try:
-        if key == "p":
-            items = dedupe_items(S.picsum_discover(36, exclude=seen))
-            return {"items": items,
-                    "status": f"Picsum · {len(items)} 张", "name": name}
-        if key == "b":
-            items = dedupe_items(S.bing_random_items(36, exclude=seen))
-            return {"items": items,
-                    "status": f"Bing · {len(items)} 张", "name": name}
-        if key == "k":
-            items = dedupe_items(S.skypixel_random_items(24, exclude=seen))
-            return {"items": items,
-                    "status": f"天镜 · {len(items)} 张", "name": name}
-        if key in ("x", "n"):
-            if S.source_status(key) == "未配置":
-                return {"items": [],
-                        "status": f"{name} 未配置 API KEY：请到「设置 → 图源与 API KEY」填写",
-                        "name": name}
-            items = dedupe_items(S.source_random(key, 36, exclude=seen))
-            status = (f"{name} · {len(items)} 张" if items
-                      else f"{name} 暂无结果，点「换一批」重试")
+        if key == "w":
+            if not S.source_on("w") or S.source_weight("w", 36) <= 0:
+                return {"items": [], "status": _unavailable(), "name": name}
+            items = dedupe_items(S.source_random("w", S.source_weight("w", 36), exclude=seen))
+            status = t(f"{name} · {len(items)} 张", f"{name} · {len(items)} images") if items else t("Commons 暂无符合授权条件的图片，请检查网络或稍后重试。", "No eligible Commons images. Check the network or retry later.")
             return {"items": items, "status": status, "name": name}
         if key == "l":
+            if not S.source_on("l"):
+                return {"items": [], "status": t("本地图源已关闭", "Local source is disabled"), "name": name}
             if not local_dir or not os.path.isdir(local_dir):
-                return {"items": [],
-                        "status": "本地图库未设置：请到「设置 → 本地图库目录」选择一个文件夹",
-                        "name": name}
+                return {"items": [], "status": t("本地图库未设置，请在设置中选择一个文件夹。", "Choose a local library folder in Settings."), "name": name}
             items = dedupe_items(S.local_scan(local_dir, exclude=seen, n=36))
-            return {"items": items, "status": f"本地 · {len(items)} 张", "name": name}
-        return {"items": [], "status": f"{name} 暂无结果", "name": name}
-    except Exception as ex:
-        return {"items": [], "status": f"{name} 加载失败: {str(ex)[:90]}", "name": name}
+            return {"items": items, "status": t(f"本地 · {len(items)} 张", f"Local · {len(items)} images"), "name": name}
+        return {"items": [], "status": t("公开版不提供此图源", "This source is unavailable in the public edition"), "name": name}
+    except Exception:
+        return {"items": [], "status": t(f"{name} 加载失败", f"{name} could not be loaded"), "name": name}
 
 
 def fetch_sky_append(seen=None, default_n=10):
-    """「全部」页浏览态的 SkyPixel 增量补全。"""
-    if not S.source_on("k"):
-        return []
-    n_k = S.source_weight("k", default_n)
-    if n_k <= 0 or S._sk_cooling():
-        return []
-    return dedupe_items(S.skypixel_random_items(n_k, exclude=seen))
+    return []
 
 
 def plan_page_load(req, seen=None, local_dir=""):
@@ -254,6 +168,6 @@ def plan_page_load(req, seen=None, local_dir=""):
         got = fetch_single_source(src, seen=seen, local_dir=local_dir)
         got["kind"] = "single"
         return got
-    got = fetch_mix_browse(seen=seen)
+    got = fetch_mix_browse(seen=seen, local_dir=local_dir)
     got["kind"] = "mix"
     return got

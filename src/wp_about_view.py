@@ -22,7 +22,7 @@ def _build_about_page(host, parent):
     title_lbl = tk.Label(box, text=APP_DISPLAY, bg=pal.win_bg, fg=pal.ink,
                          font=dyn_font(26))
     title_lbl.pack(anchor="w")
-    tk.Label(box, text=f"{APP_CREDIT}  ·  v{APP_VERSION}",
+    tk.Label(box, text=f"{APP_CREDIT}  ·  {_trui('公开版', 'PUBLIC EDITION')}  ·  v{APP_VERSION}",
              bg=pal.win_bg, fg=pal.muted, font=dyn_font(12)).pack(
         anchor="w", pady=(int(5 * CS), int(16 * CS)))
 
@@ -32,7 +32,7 @@ def _build_about_page(host, parent):
     desc_lbl = tk.Label(
         box,
         text=(_trui(f"多源融合（{_src_list}）｜ 全库搜索 ｜ 定时自动换壁纸\n"
-              "自动适配屏幕分辨率（多屏各出各图）｜ 全部缩略图本地缓存", f'Sources ({_src_list}) | Search | Scheduled wallpaper rotation\nPer-monitor fitting | Local thumbnail cache')),
+              "自动适配屏幕分辨率（多屏各出各图）｜ 全部缩略图本地缓存\n在线图片请查看来源页的作者与许可。", f'Sources ({_src_list}) | Search | Scheduled wallpaper rotation\nPer-monitor fitting | Local thumbnail cache\nFor online images, consult the author and license on the source page.')),
         bg=pal.win_bg, fg=pal.muted, font=dyn_font(14), justify="left",
         wraplength=int(720 * CS),
     )

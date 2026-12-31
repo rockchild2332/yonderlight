@@ -26,12 +26,12 @@ if defined ECHO_WP_NO_PAUSE set "NO_PAUSE=1"
 if /i "%~1"=="--no-pause" set "NO_PAUSE=1"
 cd /d "%~dp0"
 
-set "PY=%~dp0.venv\Scripts\python.exe"
+set "PY=%LOCALAPPDATA%\Python\pythoncore-3.14-64\python.exe"
 if exist "%PY%" (
-    set "PY_LAUNCHER=%PY%"
+    set "PY_LAUNCHER="%PY%""
 ) else (
-    py -3.14 -c "import sys" >nul 2>&1
-    if not errorlevel 1 (set "PY_LAUNCHER=py -3.14") else (set "PY_LAUNCHER=python")
+    set "PY_LAUNCHER=python"
+    py -3.14 -c "import sys" >nul 2>&1 && set "PY_LAUNCHER=py -3.14"
 )
 echo [1/4] checking python launcher...
 %PY_LAUNCHER% -c "import sys; assert sys.version_info >= (3,13)" >nul 2>&1
@@ -58,7 +58,7 @@ if errorlevel 1 (
 )
 
 echo [4/4] checking root program files...
-if not exist "%~dp0Echo's Wallpaper.exe" (
+if not exist "%~dp0Yonderlight.exe" (
     echo [FAIL] root EXE missing after install.
     if not defined NO_PAUSE pause
     exit /b 1
@@ -70,5 +70,5 @@ if not exist "%~dp0_internal" (
 )
 
 echo.
-echo Build OK. Run "Echo's Wallpaper.exe" in this folder.
+echo Build OK. Run "Yonderlight.exe" in this folder.
 if not defined NO_PAUSE pause

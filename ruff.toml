@@ -1,0 +1,45 @@
+# Ruff 保守基线：只开高信号规则，用于提交前拦真 bug，不做风格警察。
+# 用法：python -m ruff check src tests
+[lint]
+select = [
+    "B002",  # 一元前增量运算符错误
+    "B003",  # 给 os.environ 赋值
+    "B006",  # 可变默认参数
+    "B008",  # 默认参数里函数调用
+    "B012",  # finally 里 return
+    "B013",  # 冗余的 except 重绑定
+    "B014",  # 重复的 except 类型
+    "B015",  # 无用的比较
+    "B018",  # 无用的表达式
+    "B020",  # 循环变量覆盖了 iter()
+    "B021",  # f-string 作 docstring
+    "B022",  # 无参数的 contextlib.suppress
+    "B023",  # 循环变量闭包（审查报告 P0-2 同类，本项目历史真实事故）
+    "B024",  # 抽象基类没有抽象方法
+    "B025",  # 重复的 except
+    "B026",  # keyword-only star-args
+    "B031",  # itertools.groupby 元组复用
+    "B033",  # set 字面量重复项
+    "B034",  # re.sub 缺 count
+    "E711", "E712", "E714",  # == None / == True / not x is y
+    "E722",  # 裸 except
+    "F401", "F502", "F504", "F505", "F522", "F541",  # f-string/未用导入
+    "F602", "F632", "F702", "F707",  # 元组赋参错 / is 字面量 / return 在函数外
+    "F821", "F822", "F823",  # 未定义名（星号导入体系下 F821 尤其重要）
+    "F901",  # raise NotImplemented
+    "PLE", "PLW0120", "PLW0127", "PLW0128", "PLW0129", "PLW0131", "PLW0602", "PLW0603",  # pylint 错误级 + 全局变量读写告警
+    "W605",  # 无效转义
+]
+ignore = [
+    # B008：本项目大量使用 `lambda lb=item.get("label",""): ...` 默认参数落盘惯用法——
+    # 这正是 except 闭包陷阱（P0-2）的正确修法，与 B008 的教条冲突，整项目豁免。
+    "B008",
+    # PLW0603：模块级冷却/配额状态（*_FAIL_AT 等）是「模块即单例」的有意设计，
+    # 星号导入体系下不改类。
+    "PLW0603",
+]
+
+[lint.per-file-ignores]
+# 星号导入是本项目的主题广播机制，F401/F403/F405 属结构性选择而非错误
+"src/*.py" = ["F401", "F403", "F405"]
+"tests/*.py" = ["F401", "F403", "F405"]

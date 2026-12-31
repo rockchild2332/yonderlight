@@ -51,6 +51,7 @@ class GridController:
         self._skel_cv = None
         self._skel_active = False
         self._skel_shine_x = 0.0
+        self._skel_after_jobs = set()
         # 控制器私有状态（过渡期同步一份到 app 以兼容外部桩）
         self._vis_r0 = 0
         self._vis_r1 = 0
@@ -91,9 +92,9 @@ class GridController:
     def paint_skeleton(self):
         """在 grid_frame 内创建单个 Canvas 绘制整屏骨架，以 tag 批量驱动呼吸与扫光。"""
         app = self.app
-        if getattr(app, "_lb_open", False):
-            return
         self.stop_skeleton()
+        if getattr(app, "_lb_open", False) or getattr(app, "ui_scheme", None) == "vinyl":
+            return
         pal = _wp_theme.current_palette()
         try:
             cw, ch = app.card_w, app.card_h
@@ -167,7 +168,6 @@ class GridController:
                 self.stop_skeleton()
                 return
             prev = [0.0]
-
             def mv(e):
                 if not self._skel_active or self._skel_cv is None:
                     return
@@ -179,7 +179,6 @@ class GridController:
                     self._skel_cv.move("skel_shine", dx, 0)
                 except tk.TclError:
                     self.stop_skeleton()
-
             app.anim.to("skel_sweep", 1.4, mv, ease="linear",
                         on_done=lambda: self._skel_after(sweep))
         def breathe(sign):
@@ -189,7 +188,6 @@ class GridController:
                         lambda e: self.skel_pulse(e if sign > 0 else 1 - e),
                         ease="in_out_cubic",
                         on_done=lambda: self._skel_after(lambda: breathe(-sign)))
-
         if shine_w > 0 and dist > 0:
             sweep()
         breathe(1)
@@ -197,8 +195,14 @@ class GridController:
     def _skel_after(self, fn):
         if not self._skel_active or self._skel_cv is None:
             return
+        cv = self._skel_cv
         try:
-            self.app.root.after(20, fn)
+            def restart():
+                self._skel_after_jobs.discard(job)
+                if self._skel_active and self._skel_cv is cv:
+                    fn()
+            job = self.app.root.after(20, restart)
+            self._skel_after_jobs.add(job)
         except tk.TclError:
             self.stop_skeleton()
 
@@ -215,6 +219,10 @@ class GridController:
             self.stop_skeleton()
 
     def _stop_skel_anims(self):
+        for job in self._skel_after_jobs:
+            try: self.app.root.after_cancel(job)
+            except tk.TclError: pass
+        self._skel_after_jobs.clear()
         if getattr(self.app, "anim", None) is not None:
             self.app.anim.cancel("skel_sweep")
             self.app.anim.cancel("skel_breathe")
@@ -251,13 +259,13 @@ class GridController:
             with app._data_lock:
                 app._last_items = []
                 app.items = []
-            if getattr(app, "ui_scheme", None) == "vinyl" and app._tab in ("mix", "gallery"):
+            if getattr(app, "ui_scheme", None) == "vinyl":
                 vctrl = getattr(app, "_vinyl_ctrl", None)
-                if vctrl is not None:
+                if vctrl is not None and app._tab in ("mix", "gallery"):
                     vctrl.show_status_view("search", m)
-            self.paint_skeleton()
+            else:
+                self.paint_skeleton()
             app.status_var.set(m)
-
         app._ui(job)
 
     def place_grid_window(self):
@@ -313,14 +321,12 @@ class GridController:
             return
         lo, tgt = res
         self._scroll_target = tgt
-
         def apply(t):
             try:
                 app.canvas.yview_moveto(_lerp(lo, tgt, t))
             except tk.TclError:
                 return
             self.schedule_virtualize()
-
         app.anim.to("scroll", 0.22, apply, ease="out_cubic")
 
     def on_func_resize(self, e):
@@ -356,13 +362,11 @@ class GridController:
             return
         lo, tgt = res
         self._func_scroll_target = tgt
-
         def apply(t):
             try:
                 app.func_canvas.yview_moveto(_lerp(lo, tgt, t))
             except tk.TclError:
                 pass
-
         app.anim.to("func_scroll", 0.22, apply, ease="out_cubic")
 
     def on_canvas_jump(self, _e=None):
@@ -714,7 +718,6 @@ class GridController:
         tab_at_call = getattr(app, "_tab", None)
         if app._tab == "mix":
             items = app._visible_items(items)
-
         def job():
             if req is not None and not app._load_req_ok(req):
                 return
@@ -724,7 +727,6 @@ class GridController:
             app.anim.cancel_tag("card")
             app.anim.cancel_tag("enter")
             self._bump_gen()
-
             # 若当前处于黑胶展厅模式，同步驱动黑胶主舞台
             scheme = getattr(app, "ui_scheme", None) or (
                 app.st.get("ui_scheme") if isinstance(getattr(app, "st", None), dict) else None
@@ -735,7 +737,6 @@ class GridController:
                     vctrl.set_items(items)
                 except Exception as e:
                     log(f"vinyl set_items fail {e}")
-
             avail = app.canvas.winfo_width()
             if avail > 120:
                 cols, cw, chh = self.compute_layout(avail)
@@ -789,7 +790,6 @@ class GridController:
             status_text = format_grid_status(app, items)
             if status_text:
                 app.status_var.set(status_text)
-
         app._ui(job)
 
     def thumb_still_wanted(self, card):
@@ -833,18 +833,18 @@ class GridController:
             kind = classify_image_request(item, source)
             if kind == "local":
                 img = load_local_preview_rgb(local_image_path(item, source))
-            elif kind == "remote" or (kind == "invalid_remote" and classify_image_request({}, thumb_url(item)) == "remote"):
+            elif classify_image_request(item, thumb_url(item)) == "remote":
                 data = load_cached_thumb(sid)
                 if data is None:
                     with _PROXY_SEM:
                         try:
                             url = thumb_url(item)
-                            if classify_image_request({}, url) != "remote":
+                            if classify_image_request(item, url) != "remote":
                                 raise OSError("图源缩略地址无效")
                             data = http_get(url, timeout=30)
                         except Exception:
                             fb = item.get("thumb_fb")
-                            if classify_image_request({}, fb) != "remote":
+                            if classify_image_request(item, fb) != "remote":
                                 raise
                             data = http_get(fb, timeout=30)
                     from_net = True

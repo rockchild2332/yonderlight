@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Echo's Wallpaper - 桌面壁纸挑选器主程序（窗口装配、核心协调与入口）。"""
+"""Yonderlight · 彼方 - 桌面壁纸挑选器主程序（窗口装配、核心协调与入口）。"""
 import ctypes, functools, gc, json, os, queue, sys, threading, time, traceback
 import tkinter as tk
 from tkinter import filedialog, messagebox
@@ -21,14 +21,14 @@ import wp_gallery as _wp_gallery, wp_gallery_view as _wp_gallery_view, wp_grid_v
 import wp_hero_view as _wp_hero_view, wp_pages_view as _wp_pages_view, wp_preview as _wp_preview
 import wp_rotation_view as _wp_rotation_view, wp_scheduler as _wp_scheduler, wp_search_view as _wp_search_view
 import wp_settings, wp_settings_view as _wp_settings_view
-import wp_source_pexels, wp_source_unsplash, wp_sources as _wp_sources  # noqa: F401
+import wp_sources as _wp_sources
 import wp_net as _wp_net, wp_render as _wp_render, wp_theme as _wp_theme, wp_tray as _wp_tray, wp_util as _wp_util
 from wp_const import APP_DISPLAY, APP_USER_MODEL_ID, CS, DATA_DIR, ICO_FILE, WALL_DIR_DEFAULT, check_wall_dir
 from wp_i18n import t as _t
 from wp_net import http_get, log
 from wp_render import CardSkin, CardView, make_app_icon
 from wp_settings import load_settings, save_settings
-from wp_sources import SRC_NAMES, bing_api_window, bing_archive_update
+from wp_sources import SRC_NAMES
 from wp_theme import _resolve_theme
 from wp_tray import tray_status_text
 from wp_util import Animator, CARD_PAD, _set_taskbar, _set_window_icon, _toplevel_hwnd, _win_restore, _work_area
@@ -138,25 +138,16 @@ class App:
         # registry entry or delete the legacy scheduled task automatically.
         if "--repair-startup" in sys.argv:
             self._repair_autostart()
-            threading.Thread(target=self._cleanup_legacy_task, daemon=True).start()
         self.root.after_idle(self._load_first)
-        threading.Thread(target=self._bing_archive_job, daemon=True).start()
+        threading.Thread(target=self._start_background_services, daemon=True).start()
 
-    def _bing_archive_job(self):
-        """启动后台服务扇出与 Bing 归档增量更新（只扇出一次）。"""
+    def _start_background_services(self):
+        """启动公开版后台服务（只扇出一次）。"""
         if not self._boot_services_started:
             self._boot_services_started = True
             for tgt in (self.rotator, self._wake_watch): threading.Thread(target=tgt, daemon=True).start()
             if self._minimized_launch: threading.Thread(target=self._boot_wallpaper_guard, daemon=True).start()
             self._ui(self._rearm_theme_watch)
-        try:
-            if not _wp_sources.source_on("b"):
-                log("bing archive skipped: source off"); return
-            total, added = bing_archive_update(_quiet(bing_api_window, 8) or [])
-            if added:
-                self._ui(lambda: self.status_var.set(_t("Bing 归档已更新：+{added} 张（本地共 {total} 张，随使用持续积累）", "Bing archive updated: +{added} ({total} total)", added=added, total=total)))
-        except Exception as e:
-            log(f"bing archive job fail {e}\n{traceback.format_exc()[-600:]}")
 
     def _wake_watch(self):
         _wp_desktop._wake_watch(lambda: self._ui(self._bring_to_front),
@@ -189,14 +180,14 @@ class App:
     def _make_window_visible(self):
         try:
             self.root.deiconify(); self.root.attributes("-alpha", 1.0)
-            _set_taskbar(self.hwnd, APP_DISPLAY, show_in_taskbar=True); _win_restore(self.hwnd)
+            _set_taskbar(self.hwnd, APP_DISPLAY + _t(" · 公开版", " · Public"), show_in_taskbar=True); _win_restore(self.hwnd)
         except Exception:
             log(f"make window visible fail {traceback.format_exc()[-300:]}")
 
     def _build_ui(self):
         """构建无边框主窗口、恢复几何记忆、绑定全局快捷键与事件驱动 UI 泵。"""
         self.anim = _wp_util.ANIM = Animator(self.root, fps=60)
-        self.root.title(APP_DISPLAY)
+        self.root.title(APP_DISPLAY + _t(" · 公开版", " · Public"))
         W0, H0, min_w, min_h = int(1280 * CS), int(840 * CS), int(1000 * CS), int(660 * CS)
         sx, sy, sw, sh = _work_area()
         min_w, min_h = min(min_w, sw), min(min_h, sh)
@@ -219,7 +210,7 @@ class App:
         self.hwnd = _toplevel_hwnd(self.root)
         def _taskbar_setup():
             _set_window_icon(self.hwnd, ICO_FILE)
-            _set_taskbar(self.hwnd, APP_DISPLAY, show_in_taskbar=not self._minimized_launch)
+            _set_taskbar(self.hwnd, APP_DISPLAY + _t(" · 公开版", " · Public"), show_in_taskbar=not self._minimized_launch)
         self.root.after(80, _taskbar_setup)
         self.root.bind("<Motion>", self._on_root_motion)
         for ev, fn in (("<Button-1>", self._on_root_press), ("<B1-Motion>", self._on_root_drag),
@@ -432,48 +423,6 @@ class App:
         self._place_grid_window()
         self._sync_cards()
         self.status_var.set(status_fn(add))
-    def _append_skypixel(self, base_items, req=None):
-        if req is not None and (req.get("searching") or req.get("mode") != "browse" or req.get("src") != "all"):
-            return
-        try:
-            with self._data_lock:
-                seen_snap = list(self._seen)
-            items = self._visible_items(_wp_discovery.fetch_sky_append(seen=seen_snap))
-        except Exception as ex:
-            log(f"append skypixel fail {ex}")
-            return
-        if items:
-            self._ui(lambda: self._append_cards(
-                items, lambda _a: _t("多源融合 · {n} 张", "Curated mix · {n} items", n=len(self._last_items)))
-                if (req is None or self._load_req_ok(req))
-                and self._tab == "mix" and self._src_filter == "all" and not self._searching else None)
-    def _append_theme_slow(self, q, page, base_items, req=None):
-        try:
-            got = _wp_discovery.fetch_theme_slow(q, page=page)
-            items, note = self._visible_items(got.get("items") or []), got.get("note") or ""
-        except Exception as ex:
-            log(f"theme slow fail: {ex}"); items, note = [], ""
-        def job():
-            if (self._tab != "mix" or not self._searching or not self._theme_chip
-                    or self._search_q != q or self._search_page != page): return
-            if req is not None and not self._load_req_ok(req): return
-            if req is not None and self._discovery_main_pending: self._ui(job); return
-            if items:
-                with self._data_lock: empty_now = not self._last_items
-                if empty_now or not base_items:
-                    self._search_src = _t("主题池 · {n}", "Theme · {n}", n=note or _t("天镜", "SkyPixel"))
-                    self._render_grid(items, req=req)
-                else:
-                    merged = _wp_discovery.merge_append(self._last_items, items)
-                    self._append_cards(merged, lambda _a: _t(
-                        "{s}+{m} · 共 {n} 张", "{s}+{m} · {n} total",
-                        s=self._search_src, m=note, n=len(self._last_items)))
-            elif not base_items:
-                self._render_grid([], req=req)
-                self.status_var.set(_t("「{q}」暂无更多结果，换个主题或词试试",
-                                       'No more results for "{q}", try another topic', q=q))
-        self._ui(job)
-
     def _load_page(self, req=None):
         if self._tab != "mix": return
         req = self._snapshot_load_req() if req is None else req
@@ -481,8 +430,6 @@ class App:
         tab_at_start, self._discovery_main_pending = self._tab, True
         _empty = lambda r, msg: (self.status_var.set(msg), self._render_grid([], req=r),
                                  setattr(self, "_discovery_main_pending", False)) if self._load_req_ok(r) else None
-        _slow = lambda its: threading.Thread(
-            target=self._append_theme_slow, args=(req.get("q"), req.get("page") or 1, its, req), daemon=True).start()
         try:
             lbl = (_t("搜索中…", "Searching…") if self._searching else
                    (_t("正在加载多源融合…", "Loading curated mix…") if self._src_filter == "all"
@@ -501,23 +448,14 @@ class App:
             elif kind == "search":
                 if plan.get("ok") is False:
                     self._ui(lambda r=req, m=plan.get("empty_status"): _empty(r, m)); return
-                self._ui(lambda r=req, qq=req.get("q"), h=plan.get("hint") or "", n=plan.get("bing_count") or 0:
+                self._ui(lambda r=req, qq=req.get("q"), h=plan.get("hint") or "":
                          self.status_var.set(_t(
-                             "搜索「{qq}」{h}（本地 Bing {n} 张）…", 'Searching "{qq}"{h} ({n} local Bing)…',
-                             qq=qq or _t("风景", "landscape"), h=h, n=n)) if self._load_req_ok(r) else None)
-            if plan.get("wait_slow"):
-                self._ui(lambda r=req: self.status_var.set(
-                    _t("主题快源暂无结果，正在等待慢速图源…", "Waiting for additional sources…")) if self._load_req_ok(r) else None)
-                self._discovery_main_pending = False
-                if plan.get("schedule_slow"): _slow(items)
-                return
+                             "搜索「{qq}」{h}…", 'Searching "{qq}"{h}…',
+                             qq=qq or _t("风景", "landscape"), h=h)) if self._load_req_ok(r) else None)
             if not items:
                 msg = plan.get("empty_status") or _t("「」暂无结果，换个词或点「换一批」", "No results yet — try another keyword or Shuffle")
                 self._ui(lambda r=req, m=msg: _empty(r, m)); return
             self._commit_discovery_result(items, req, search_src=plan.get("search_src"))
-            if plan.get("schedule_slow"): _slow(items)
-            if plan.get("append_sky") and not req.get("searching"):
-                threading.Thread(target=self._append_skypixel, args=(items, req), daemon=True).start()
         except Exception as ex:
             msg = str(ex)
             hint = (_t("（图源连接失败，请切换「网络」档位或稍后重试）", " (Connection failed, check network settings or retry)")

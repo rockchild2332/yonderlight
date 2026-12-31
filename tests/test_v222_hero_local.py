@@ -48,10 +48,10 @@ def test_source_mapping():
     with h.patches():
         h.select(r);assert h.images[-1][1]==color(BLUE) and not h.net and h.ctrl._display_identity[0]=='remote'
         h.clear();h.select(dict(r,full=str(a),_local_sid='l-authorized',_offline=True))
-        assert h.images==[('b-map',color(GREEN))] and h.reads==[(str(a),50*1024*1024)] and not h.net and h.notices
+        assert h.images==[(r['sid'],color(GREEN))] and h.reads==[(str(a),50*1024*1024)] and not h.net and h.notices
         assert h.ctrl._display_identity[0]=='local' and thumb.read_bytes()==RED and hi.read_bytes()==BLUE
         h.clear();h.select(dict(r,local_path=str(b),_src='mine'))
-        assert h.images==[('b-map',color(PURPLE))] and h.reads==[(str(b),50*1024*1024)] and not h.net and h.notices
+        assert h.images==[(r['sid'],color(PURPLE))] and h.reads==[(str(b),50*1024*1024)] and not h.net and h.notices
         h.clear();h.select(dict(r,_offline=True,_local_sid='l-missing'))
         assert not h.images and not h.reads and not h.net and failed(h.notices[-1]) and h.ctrl._display_sid is None
         h.clear();h.select(dict(r,full=str(ROOT/'absent.jpg'),_local_sid='l-absent'))
@@ -89,7 +89,7 @@ def test_local_limit_cancel():
     print('PASS local >50MiB fails; cancellation on actual first read chunk silent')
 def test_exact_remote_and_deleted_local():
     h=Harness();r=item('b-exact');thumb,hi=paths(r);thumb.write_bytes(RED);hi.write_bytes(BLUE)
-    changed=dict(r,full=r['full']+'?variation=new')
+    changed=item('b-exact-new',sid=r['sid'])
     changed_hi=Path(pc.hero_cache_path(changed,changed['full'],(100,80)))
     assert changed_hi != hi
     with h.patches(),patch.object(sources,'_gc_preview_cache',lambda:None):

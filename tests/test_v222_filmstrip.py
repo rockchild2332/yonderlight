@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from PIL import Image
+from public_media_fixture import item
 
 with tempfile.TemporaryDirectory(prefix="wp_filmstrip_") as td:
     os.environ["WP_DATA_DIR"] = os.environ["APPDATA"] = td
@@ -32,7 +33,7 @@ with tempfile.TemporaryDirectory(prefix="wp_filmstrip_") as td:
     red, green = jpeg((220, 10, 10)), jpeg((10, 220, 10))
     local_path = Path(td) / "local.jpg"
     local_path.write_bytes(green)
-    remote = {"sid": "p234", "full": "https://example.invalid/full", "thumb": "https://example.invalid/thumb"}
+    remote = item("Filmstrip", sid="w234")
     mapped = dict(remote, full=str(local_path), _local_sid="l123", _offline=True)
     missing = dict(remote, _offline=True)
     rkey, lkey, mkey = map(film.film_identity, (remote, mapped, missing))
@@ -50,7 +51,7 @@ with tempfile.TemporaryDirectory(prefix="wp_filmstrip_") as td:
     cache.write_bytes(b"corrupt")
     with patch.object(film, "http_get", return_value=red) as fetch:
         assert red_dominant(film.load_film_frame(rkey, (60, 40), threading.Event()))
-        assert fetch.call_count == 1 and cache.read_bytes() == red
+        assert fetch.call_count == 1 and fetch.call_args.args == (remote["thumb"],) and cache.read_bytes() == red
     print("PASS corrupt remote thumbnail repaired only from remote")
     cache.unlink()
     with patch.object(film, "http_get", return_value=b"x" * (2 * 1024 * 1024 + 1)):
@@ -109,10 +110,10 @@ with tempfile.TemporaryDirectory(prefix="wp_filmstrip_") as td:
     assert event.is_set() and not h.queue.jobs and not h._film_inflight
     print("PASS stale commit suppressed and queued fetch cancelled")
     h = Harness()
-    h._items = [dict(remote, sid=f"p{i}", thumb=f"https://example.invalid/thumbnail/{i}") for i in range(1000)]
+    h._items = [item(f"Frame{i}", sid=f"w{i+1}") for i in range(1000)]
     h._film_scroll_x = 500 * 65
     h._prefetch_filmstrip()
-    visible = {int(k[1][1:]) for k in h._film_inflight}
+    visible = {int(k[1][1:])-1 for k in h._film_inflight}
     assert 500 in visible and min(visible) >= 499 and max(visible) < 520
     assert len(visible) < 25 and 0 not in visible
     h._cancel_film_jobs()

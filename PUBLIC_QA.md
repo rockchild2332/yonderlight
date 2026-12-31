@@ -1,0 +1,15 @@
+# Public release verification scope
+
+The private edition retains its full original regression suite and legacy provider evolution. The public edition removes unapproved provider runtime code and replaces provider-specific/old-key/obsolete legacy-identity tests with public contracts. No original test files were removed from the personal project.
+
+Retained shared tests cover controls, rotation UI, caption layout, image guards, local image decode, history, release installation and desktop behavior. Media cache, source isolation, cancellation, interactive image, filmstrip and lightbox tests were migrated to synthetic verified Commons fixtures. Dedicated public suites cover restricted network/redirect transport, Commons schema/license identity, trusted provenance and byte-bound offline copies, source registry and scheduling, cold English/Chinese startup, real isolated Tk dual-theme UI, actual search/favorite/tag/hide/preview/wallpaper flow using mocked OS/network boundaries, atomic settings and public identity, and shared theme loading/empty actions.
+
+Removed from the public test directory are obsolete personal-only fixtures requiring the old restricted provider registry, key dialog, old app name or unsafe legacy metadata. Their original coverage remains in the separate personal source tree; they are not reported as passed public tests. All tests executed by the public verifier retain a fail-closed nonzero exit on failure.
+
+Actual online verification is separate from offline regression tests: official Commons metadata is parsed and filtered by the public adapter; one accepted CC0 thumbnail was retrieved and decoded through the guarded network path. Search service errors are shown as temporary unavailability, not permission to retry bypassing quotas or substitute unrelated keyword results. Long-running behavior and the separate future macOS/Linux ports are not certified by these tests.
+
+## Windows release check
+
+2026-12-31 / v2.20.6: all 28 isolated Windows test runs passed (27 test scripts plus a separate English cold-start run). The frozen public Windows executable reports 2.20.6 and passed separate Chinese and English smoke tests. The independent theme checks cover both languages and both visual themes, including search focus, loading, empty results and recovery actions. The live network check validated a fixed default collection of 17 CC0 Commons files and decoded an actual 960 x 720 accepted thumbnail. Keyword search remains subject to official service availability.
+
+2026-12-31 / v2.20.7: 29 isolated Windows test runs passed (28 scripts plus separate English cold-start), followed by a verified frozen version 2.20.7 and successful Chinese/English executable smoke tests. Final independent targeted regression also passed on both themes and languages after fixing hidden-grid animation during page departures. New focused search-prompt tests verify right-click forwarding and paste, stable visual placement and a genuinely empty query. The public source remains limited to Commons and local images. Actual v2.20.6 screenshots are retained because the visible design is unchanged.

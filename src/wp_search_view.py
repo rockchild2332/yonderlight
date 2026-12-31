@@ -15,9 +15,10 @@ from wp_theme import _hex2rgb, lerp_color
 from wp_util import CARD_PAD, _toplevel_hwnd, current_win_scale, dyn_font
 import wp_util as _wp_util
 
-Q_PLACEHOLDER_ZH = Q_PLACEHOLDER_EN = "What light through yonder window breaks?"
+_SEARCH_QUOTE = "What light through yonder window breaks?"
+Q_PLACEHOLDER_ZH = Q_PLACEHOLDER_EN = _SEARCH_QUOTE
 _OLD_PLACEHOLDERS = ("此刻想看怎样的风景？", "What scenery calls to you today?",
-                     "搜索风景、山川、星空…  ( / )", "Search landscapes, mountains, stars…  ( / )")
+                     "搜索风景、山川、星空…  ( / )", "Search landscapes, mountains, stars…  ( / )", f"{_SEARCH_QUOTE}  — 莎士比亚", f"{_SEARCH_QUOTE}  — William Shakespeare")
 
 
 def q_placeholder():
@@ -139,46 +140,19 @@ def build_search_input_row(parent, host, pal, font_px, icon_base_px, line_pady):
             st_ic["photo"] = ImageTk.PhotoImage(im.convert("RGB"))
             icon_lbl.configure(bg=c_bg, image=st_ic["photo"])
             icon_lbl.image = st_ic["photo"]
-            paint_author()
         except tk.TclError:
             pass
 
     host._paint_search_icon = _paint_icon
+    _paint_icon()
 
-    entry = host.q_entry = tk.Entry(
+    host.q_entry = tk.Entry(
         row, textvariable=host.q_var, bd=0, bg=pal.win_bg, fg=pal.ink,
         insertbackground=pal.brass, font=dyn_font(font_px), highlightthickness=0,
     )
-    entry.pack(side="left", fill="x", expand=True)
-    def hint_label(text, size, fade):
-        lbl = tk.Label(row, text=text, bg=pal.win_bg, fg=lerp_color(pal.muted, pal.win_bg, fade),
-                       font=dyn_font(size), bd=0, padx=0, pady=0, anchor="w", cursor="xterm")
-        lbl.bind("<Button-1>", lambda _e: host._focus_search())
-        return lbl
-    ghost = host._search_quote_lbl = hint_label(q_placeholder(), font_px, 0.13)
-    author = host._search_author_lbl = hint_label(t("— 莎士比亚", "— William Shakespeare"), 11, 0.16)
-    def paint_author(_e=None):
-        """空输入时用引文浮层（不写入 q_var）；窄窗保留光标及真实输入空间。"""
-        try:
-            raw, width = host.q_var.get(), entry.winfo_width()
-            inset = max(4, int(6 * CS)) if not raw else 0
-            quote_w = dyn_font(font_px).measure(q_placeholder())
-            if not raw and width > inset:
-                ghost.place(in_=entry, x=inset, rely=0.5, anchor="w", width=min(quote_w + 2, width - inset))
-                ghost.lift()
-            else:
-                ghost.place_forget()
-            x = inset + quote_w + int(12 * CS)
-            if (not raw or (getattr(host, "_ph_active", False) and raw == q_placeholder())) and x + author.winfo_reqwidth() + int(4 * CS) <= width:
-                author.place(in_=entry, x=x, rely=0.5, anchor="w")
-                author.lift()
-            else:
-                author.place_forget()
-        except tk.TclError:
-            pass
-    host._paint_search_author = paint_author
-    entry.bind("<Configure>", paint_author, add="+")
-    _paint_icon()
+    host.q_entry.pack(side="left", fill="x", expand=True)
+    from wp_search_prompt import attach_search_prompt
+    attach_search_prompt(host, font_px, q_placeholder, is_placeholder_text)
 
     st_cl = {"hover": False, "bg": pal.win_bg, "sc": current_win_scale(), "photo": None}
     clr_lbl = tk.Label(row, bg=pal.win_bg, cursor="hand2", padx=int(4 * CS), pady=int(2 * CS))
@@ -289,13 +263,13 @@ class SearchController:
     """管理无框微词筛选、搜索框占位符、搜索历史浮层与快捷键路由。"""
 
     MOOD_CHIPS = (("all", "全部"), ("山岳", "山川"), ("海洋", "暮海"), ("雾林", "雾林"), ("夜空", "星河"))
-    SOURCE_CHIPS = (("b", "Bing"), ("p", "Picsum"), ("k", "SkyPixel"), ("l", "本地"), ("x", "Pexels"), ("n", "Unsplash"))
+    SOURCE_CHIPS = (("w", "维基共享"), ("l", "本地"))
     CHIP_DEFS = MOOD_CHIPS + SOURCE_CHIPS
     CHIP_QUERY = {
         "山岳": "山", "山川": "山", "海洋": "海", "暮海": "海",
         "雾林": "森林", "极简": "极简", "夜空": "星空", "星河": "星空",
     }
-    _CHIP_EN = {"all": "All", "山岳": "Mountains", "海洋": "Ocean", "雾林": "Forest", "夜空": "Night Sky", "l": "Local"}
+    _CHIP_EN = {"all": "All", "山岳": "Mountains", "海洋": "Ocean", "雾林": "Forest", "夜空": "Night Sky", "w": "Commons", "l": "Local"}
     Q_PLACEHOLDER = Q_PLACEHOLDER_ZH
     SEARCH_HIST_MAX = 10
 
@@ -399,22 +373,22 @@ class SearchController:
     def sync_clear_btn(self):
         """根据输入框是否存在真实内容自动浮现或隐藏右侧轻巧 × 清除按钮。"""
         app = self.app
+        raw = str(app.q_var.get() or "") if getattr(app, "q_var", None) is not None else ""
+        self._ph_active = app._ph_active = (not raw or is_placeholder_text(raw))
+        paint_author = getattr(app, "_paint_search_author", None)
+        if callable(paint_author): paint_author()
         btn = getattr(app, "_search_clear_btn", None)
         if btn is None:
             return
         try:
             if not btn.winfo_exists():
                 return
-            raw = str(app.q_var.get() or "") if getattr(app, "q_var", None) is not None else ""
-            has_text = (not self._ph_active) and bool(raw.strip()) and (not is_placeholder_text(raw)) and (raw != self.Q_PLACEHOLDER)
+            has_text = bool(raw.strip()) and not is_placeholder_text(raw)
             if has_text:
                 if btn.winfo_manager() != "pack":
                     btn.pack(side="right", padx=(int(6 * CS), 0))
             elif btn.winfo_manager():
                 btn.pack_forget()
-            paint_author = getattr(app, "_paint_search_author", None)
-            if callable(paint_author):
-                paint_author()
         except tk.TclError:
             pass
 
@@ -450,7 +424,6 @@ class SearchController:
             sbar,
             getattr(app, "_search_row", None),
             getattr(app, "q_entry", None),
-            getattr(app, "_search_quote_lbl", None), getattr(app, "_search_author_lbl", None),
             getattr(app, "chips_row", None),
             self._sep_lbl,
             self._search_back_lbl,
@@ -463,7 +436,7 @@ class SearchController:
                     pass
         for chip in self._chip_widgets.values():
             chip.set_bg(col_hex)
-        for fn_name in ("_paint_search_icon", "_paint_search_clear"):
+        for fn_name in ("_paint_search_icon", "_paint_search_clear", "_paint_search_author"):
             fn = getattr(app, fn_name, None)
             if callable(fn):
                 fn(bg=col_hex)
@@ -483,39 +456,16 @@ class SearchController:
 
     def ph_on(self):
         app = self.app
-        self._release_entry_focus()
-        ph = q_placeholder()
-        if self._ph_active:
-            qv = getattr(app, "q_var", None)
-            if qv is not None and qv.get() != ph:
-                qv.set(ph)
-            self.sync_clear_btn()
-            return
-        self._ph_active = True
-        app._ph_active = True
         qv = getattr(app, "q_var", None)
-        if qv is not None:
-            qv.set(ph)
-        qe = getattr(app, "q_entry", None)
-        if qe is not None:
-            pal = _wp_theme.current_palette()
-            _quiet(qe.configure, fg=lerp_color(pal.muted, pal.win_bg, 0.13))
+        if qv is not None and qv.get():
+            qv.set("")
         self.sync_clear_btn()
 
     def ph_off(self):
         app = self.app
         qv = getattr(app, "q_var", None)
-        if (not self._ph_active and not getattr(app, "_ph_active", False)
-                and not is_placeholder_text(_quiet(qv.get) if qv is not None else None)):
-            self.sync_clear_btn()
-            return
-        self._ph_active = False
-        app._ph_active = False
-        if qv is not None:
+        if qv is not None and is_placeholder_text(qv.get()):
             qv.set("")
-        qe = getattr(app, "q_entry", None)
-        if qe is not None:
-            _quiet(qe.configure, fg=_wp_theme.current_palette().ink)
         self.sync_clear_btn()
 
     def q_focus_in(self, _e=None):
@@ -579,7 +529,7 @@ class SearchController:
         app = self.app
         pal = _wp_theme.current_palette()
         self.q_hist_hide()
-        hist = app.st.get("search_history") or []
+        hist = [q for q in (app.st.get("search_history") or []) if isinstance(q, str) and q.strip() and not is_placeholder_text(q.strip())]
         if not hist:
             return
         try:
@@ -707,6 +657,10 @@ class SearchController:
             app.gallery.pack(fill="both", expand=True)
             app.func_wrap.pack_forget()
         else:
+            # The loading wall is no longer visible; terminate sweep/breathe and their restarts.
+            stop_skeleton = getattr(app, "_stop_skeleton", None)
+            if callable(stop_skeleton):
+                _quiet(stop_skeleton)
             app.gallery.pack_forget()
             app.func_wrap.pack(fill="both", expand=True)
             _quiet(app.func_canvas.yview_moveto, 0)
@@ -923,7 +877,7 @@ class SearchController:
             q = str(app.q_var.get() or "").strip()
         except Exception:
             q = ""
-        if self._ph_active or not q or is_placeholder_text(q) or q == self.Q_PLACEHOLDER:
+        if not q or is_placeholder_text(q) or q == self.Q_PLACEHOLDER:
             return
         app._ph_off()
         app._theme_chip = theme_chip

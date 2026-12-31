@@ -25,7 +25,7 @@ COLD_STATE_KEYS = (
 )
 UI_SCHEMES = ("parchment", "vinyl")
 UI_LANG_MODES = ("auto", "zh", "en")
-FAV_PREFIXES = ("p", "b", "o", "c", "l", "k", "x", "n")
+FAV_PREFIXES = ("w", "l")
 _RE_FAV_SID = re.compile(r"^[a-z][A-Za-z0-9_.\-]{0,63}\Z")
 
 _SAVE_BLOCKED = False
@@ -54,7 +54,9 @@ def is_valid_fav_sid(sid):
     sid = str(sid)
     if not _RE_FAV_SID.match(sid) or ".." in sid:
         return False
-    return sid[:1] in FAV_PREFIXES
+    if sid.startswith("w"):
+        return bool(re.fullmatch(r"w[1-9][0-9]{0,12}", sid))
+    return sid.startswith("l") and len(sid) > 1 and "l" in FAV_PREFIXES
 
 
 def _default_settings():
@@ -289,6 +291,8 @@ def _normalize_history(hist):
         if not isinstance(entry, dict):
             continue
         item = dict(entry)
+        if not is_valid_fav_sid(item.get("sid")):
+            continue
         path = item.get("path", "")
         item["path"] = path if isinstance(path, str) else ""
         label = item.get("label", "")
@@ -473,8 +477,7 @@ def normalize_settings(s, raw=None):
             log(f"settings 字段 {_k} 类型非法（{type(s.get(_k)).__name__}），已回落默认值")
             s[_k] = list(_def) if isinstance(_def, list) else dict(_def)
     if isinstance(s.get("seen"), list):
-        s["seen"] = [str(x) for x in s["seen"] if isinstance(x, (str, int, float))
-                     and not isinstance(x, bool) and str(x)][:400]
+        s["seen"] = [x for x in s["seen"] if isinstance(x, str) and is_valid_fav_sid(x)][:400]
     if isinstance(s.get("favorites"), list):
         cleaned, seen_sid, removed = [], set(), []
         for x in s["favorites"]:
@@ -535,8 +538,11 @@ def normalize_settings(s, raw=None):
     raw_lang = s.get("ui_lang")
     lang_norm = raw_lang.strip().lower() if isinstance(raw_lang, str) else ""
     s["ui_lang"] = lang_norm if lang_norm in UI_LANG_MODES else "auto"
-    if not isinstance(s.get("sources"), dict):
-        s["sources"] = {}
+    # Public profile never retains provider credentials or legacy settings.
+    s["sources"] = {}
+    for key in ("source_on", "source_weights"):
+        current = s.get(key)
+        s[key] = {k: v for k, v in current.items() if k in FAV_PREFIXES} if isinstance(current, dict) else {}
     mode = s.get("rotation_mode")
     sched_on = _as_bool(s.get("theme_sched_on"), False)
     if "rotation_mode" not in raw or mode not in ROTATION_MODES:

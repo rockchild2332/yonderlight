@@ -13,12 +13,12 @@ set "LOG=%~dp0test_log.txt"
 set "PYTHONIOENCODING=utf-8"
 set "PYTHONUTF8=1"
 
-set "PY=%~dp0.venv\Scripts\python.exe"
+set "PY=%LOCALAPPDATA%\Python\pythoncore-3.14-64\python.exe"
 if exist "%PY%" (
-    set "PY_LAUNCHER=%PY%"
+    set "PY_LAUNCHER="%PY%""
 ) else (
-    py -3.14 -c "import sys" >nul 2>&1
-    if not errorlevel 1 (set "PY_LAUNCHER=py -3.14") else (set "PY_LAUNCHER=python")
+    set "PY_LAUNCHER=python"
+    py -3.14 -c "import sys" >nul 2>&1 && set "PY_LAUNCHER=py -3.14"
 )
 
 echo Running tests, please wait. Do not click the test windows...

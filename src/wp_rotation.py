@@ -6,13 +6,12 @@ import time
 
 import wp_library
 import wp_sources
-import wp_source_pexels  # noqa: F401
-import wp_source_unsplash  # noqa: F401
+from wp_i18n import t
 
 MODES = ("online", "favorites", "local", "mixed", "schedule")
-DEFAULT_WEIGHTS = {"p": 24, "b": 14, "k": 36, "x": 18, "n": 18}
-_UNREADY_MARKS = ("未配置", "未启用", "冷却", "限流")
-_NO_THEME_SEARCH = frozenset({"p", "l"})
+DEFAULT_WEIGHTS = {"w": 36, "l": 36}
+_UNREADY_MARKS = ("未配置", "未启用", "冷却", "限流", "不可用", "disabled", "cooling", "unavailable")
+_NO_THEME_SEARCH = frozenset({"l"})
 
 
 def choose_item(st, wall_dir, *, mode=None, query=None):
@@ -22,23 +21,22 @@ def choose_item(st, wall_dir, *, mode=None, query=None):
     q = (query or "").strip() or None
 
     if mode == "favorites":
-        return _pick_from_pool(_favorite_pool(st), st, "收藏为空，先收藏几张壁纸吧")
+        return _pick_from_pool(_favorite_pool(st), st, t("收藏为空，先收藏几张壁纸吧", "No favorites yet. Save a few wallpapers first."))
     if mode == "local":
         return _pick_local(st, wall_dir)
     if mode == "online":
         return _pick_online(st, query=q)
     if mode == "mixed":
-        return _pick_mixed(st, query=q)
+        return _pick_mixed(st, query=q, wall_dir=wall_dir)
     if mode == "schedule":
         return _pick_schedule(st, query=q)
-    raise ValueError("未知的轮换模式：%s" % mode)
+    raise ValueError(t(f"未知的轮换模式：{mode}", f"Unknown rotation mode: {mode}"))
 
 
 def default_weight(prefix):
     if prefix in DEFAULT_WEIGHTS:
         return DEFAULT_WEIGHTS[prefix]
-    src = wp_sources.SOURCES.get(prefix) or {}
-    return 18 if src.get("needs_key") else 36
+    return 0
 
 
 def match_schedule(st, hour=None):
@@ -68,7 +66,7 @@ def _resolve_mode(st, mode):
     if mode:
         m = str(mode).strip().lower()
         if m not in MODES:
-            raise ValueError("未知的轮换模式：%s" % mode)
+            raise ValueError(t(f"未知的轮换模式：{mode}", f"Unknown rotation mode: {mode}"))
         return m
     raw = str(st.get("rotation_mode") or "").strip().lower()
     if raw in MODES:
@@ -76,7 +74,7 @@ def _resolve_mode(st, mode):
     return "schedule" if st.get("theme_sched_on") else "online"
 
 
-def _pick_mixed(st, query=None):
+def _pick_mixed(st, query=None, wall_dir=None):
     favs = _favorite_pool(st)
     fav_ready = bool(_filter_pool(favs, st))
     if random.random() < 0.5 and fav_ready:
@@ -92,9 +90,12 @@ def _pick_mixed(st, query=None):
         picked = _try_pick(favs, st)
         if picked:
             return picked
-    if online_err:
-        raise ValueError("混合轮换没有可用图片：收藏为空，且%s" % online_err)
-    raise ValueError("混合轮换没有可用图片：收藏和在线图源都不可用")
+    if st.get("local_dir") and _switch_on(st, "l"):
+        try:
+            return _pick_local(st, wall_dir)
+        except ValueError:
+            pass
+    raise ValueError(t("混合轮换没有可用图片，请检查本地图库、收藏或 Commons 网络。", "No images for mixed rotation. Check the local library, favorites or Commons connection."))
 
 
 def _pick_schedule(st, query=None):
@@ -111,10 +112,10 @@ def _pick_schedule(st, query=None):
 
 def _pick_local(st, wall_dir):
     if not _switch_on(st, "l"):
-        raise ValueError("本地源已关闭，无法从本地图库轮换")
+        raise ValueError(t("本地图源已关闭，无法从本地图库轮换", "Local source is disabled."))
     directory = _local_dir(st, wall_dir)
     if not directory or not os.path.isdir(directory):
-        raise ValueError("本地图库目录不可用，请先设置本地图库或成品目录")
+        raise ValueError(t("本地图库目录不可用，请先设置本地图库或成品目录", "Choose an available local library or wallpaper folder."))
     items = wp_library.scan_library(directory)
     try:
         from wp_gallery import bind_mine_identities
@@ -128,7 +129,7 @@ def _pick_local(st, wall_dir):
         full = str(it.get("full") or "")
         if full and _is_under(full, directory) and os.path.isfile(full):
             allowed.append(it)
-    return _pick_from_pool(allowed, st, "本地图库为空，没有可读的图片")
+    return _pick_from_pool(allowed, st, t("本地图库为空，没有可读的图片", "No readable images in the local library."))
 
 
 def _pick_online(st, query=None):
@@ -150,15 +151,13 @@ def _pick_online(st, query=None):
             picked = _try_pick(visible, st)
         if picked:
             return picked
-    if last_err:
-        raise ValueError("在线图源都没有取到可用图片：%s" % last_err)
-    raise ValueError("在线图源都没有取到可用图片，请检查开关、权重、KEY 或网络")
+    raise ValueError(t("Commons 未取得符合授权条件的图片，请检查网络或稍后重试。", "No eligible Commons images retrieved. Check the network or retry later."))
 
 
 def _allowed_online_sources(st, for_theme=False):
     out = []
     for prefix, src in wp_sources.SOURCES.items():
-        if prefix == "l" or (for_theme and prefix in _NO_THEME_SEARCH):
+        if prefix != "w":
             continue
         if not _switch_on(st, prefix):
             continue
@@ -175,49 +174,36 @@ def _allowed_online_sources(st, for_theme=False):
 
 
 def _source_ready(st, prefix, src):
-    if src.get("needs_key") and not _key_of(st, prefix):
+    if prefix != "w" or not src.get("enabled", lambda: False)():
         return False
-    if not src.get("needs_key") and not src["enabled"]():
+    if not _switch_on(st, prefix):
         return False
-    text = str(wp_sources.source_status(prefix) or "")
-    if any(m in text for m in _UNREADY_MARKS):
-        if "未配置" in text and src.get("needs_key") and _key_of(st, prefix):
-            return True
+    # Adapter status is cached only; no network health check on rotation.
+    try:
+        status = str(src.get("status_fn", lambda: "Ready")()).lower()
+    except Exception:
         return False
-    return True
+    return not any(m in status for m in _UNREADY_MARKS)
 
 
 def _online_empty_reason(st, for_theme=False):
-    prefixes = [p for p in wp_sources.SOURCES if p != "l"]
-    if for_theme:
-        prefixes = [p for p in prefixes if p not in _NO_THEME_SEARCH]
-    if prefixes and all(not _switch_on(st, p) for p in prefixes):
-        return "所有在线图源都已关闭"
-    on_prefixes = [p for p in prefixes if _switch_on(st, p)]
-    if on_prefixes and all(_weight_of(st, p) <= 0 for p in on_prefixes):
-        return "可用在线图源的权重都是 0"
-    keyed = [p for p in on_prefixes
-             if (wp_sources.SOURCES.get(p) or {}).get("needs_key")
-             and _weight_of(st, p) > 0]
-    free = [p for p in on_prefixes
-            if not (wp_sources.SOURCES.get(p) or {}).get("needs_key")
-            and _weight_of(st, p) > 0
-            and _source_ready(st, p, wp_sources.SOURCES[p])]
-    if keyed and not free and all(not _key_of(st, p) for p in keyed):
-        return "需要 API KEY 的图源尚未配置，且没有其他可用在线源"
-    if for_theme:
-        return "没有可用于主题检索的在线图源，请检查开关、权重或 API KEY"
-    return "没有就绪的在线图源，请检查开关、权重或 API KEY"
+    if not _switch_on(st, "w"):
+        return t("Commons 在线图源已关闭", "Commons online source is disabled.")
+    if _weight_of(st, "w") <= 0:
+        return t("Commons 在线图源权重为零", "Commons source has zero rotation weight.")
+    return t("Commons 暂不可用，请检查网络或稍后重试", "Commons is temporarily unavailable. Check the network or retry later.")
 
 
 def _fetch_one_source(prefix, st, query=None):
     """按单源抓取候选，主题首屏全看过时最多补翻第 2 页。"""
+    if prefix != "w" or not _source_can_continue(st, prefix):
+        return []
     src = wp_sources.SOURCES[prefix]
     n = max(1, min(60, _weight_of(st, prefix)))
     if query:
-        q = query if prefix == "b" else wp_sources._theme_en_query(query)
+        q = query
         page1 = _search_source(prefix, src, q, n, page=1)
-        if prefix == "b" or not page1:
+        if not page1:
             return page1
         visible = _filter_pool(page1, st)
         if _fresh_items(visible, st) or not visible or not _source_can_continue(st, prefix):
@@ -231,13 +217,14 @@ def _fetch_one_source(prefix, st, query=None):
             page1.extend(it for it in page2 if str(it.get("sid") or "") not in known)
         return page1
     items = src["random_fn"](n=n, exclude=_exclude_sids(st)) or []
-    return [it for it in items if isinstance(it, dict)]
+    return wp_sources._commons_items(items)
 
 
 def _search_source(prefix, src, query, n, page=1):
+    if prefix != "w":
+        return []
     fn = src["search_fn"]
-    items = (fn(query) or []) if prefix == "b" else (fn(query, n=n, page=page) or [])
-    return [it for it in items if isinstance(it, dict)]
+    return wp_sources._commons_items(fn(query, n=n, page=page))
 
 
 def _source_can_continue(st, prefix):
@@ -309,7 +296,7 @@ def _try_pick(items, st):
 
 
 def _filter_pool(items, st):
-    seq = [it for it in (items or []) if isinstance(it, dict) and it.get("sid")]
+    seq = [it for it in (items or []) if wp_sources.public_item_allowed(it)]
     filtered = wp_library.filter_items(seq, st) or []
     return [it for it in filtered if isinstance(it, dict)]
 
@@ -345,6 +332,8 @@ def _recent_sid(st):
 
 
 def _switch_on(st, prefix):
+    if prefix not in wp_sources.PUBLIC_SOURCE_PREFIXES:
+        return False
     m = st.get("source_on")
     if isinstance(m, dict):
         return bool(m.get(prefix, True))
@@ -352,6 +341,8 @@ def _switch_on(st, prefix):
 
 
 def _weight_of(st, prefix):
+    if prefix not in wp_sources.PUBLIC_SOURCE_PREFIXES:
+        return 0
     m = st.get("source_weights")
     if not isinstance(m, dict) or prefix not in m or m.get(prefix) is None:
         return default_weight(prefix)
@@ -362,10 +353,7 @@ def _weight_of(st, prefix):
 
 
 def _key_of(st, prefix):
-    sources = st.get("sources") if isinstance(st.get("sources"), dict) else {}
-    cfg = sources.get(prefix) if isinstance(sources.get(prefix), dict) else {}
-    key = str((cfg or {}).get("key") or "").strip()
-    return key or str(wp_sources._source_key(prefix) or "").strip()
+    return ""
 
 
 def _weighted_order(pairs):

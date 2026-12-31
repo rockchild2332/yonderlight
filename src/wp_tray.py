@@ -3,7 +3,7 @@
 import threading
 import time
 
-from wp_const import APP_DISPLAY, IS_MAC, user32
+from wp_const import APP_DISPLAY, APP_NAME, IS_MAC, user32
 from wp_i18n import current_lang, t as _t
 from wp_net import log
 
@@ -172,7 +172,7 @@ def tray_tooltip_text(st, now=None):
     status = tray_status_text(st, now=now)
     prefix = _t("运行中 · ", "Running · ")
     body = status[len(prefix):] if status.startswith(prefix) else status
-    parts = [APP_DISPLAY, body]
+    parts = [APP_DISPLAY, _t("公开版", "Public"), body]
     if st.get("auto_rotate", False):
         mode = str(st.get("rotation_mode") or "").strip().lower()
         if mode not in _MODE_TIP:
@@ -514,7 +514,7 @@ def _setup_tray(service):
         log("pystray unavailable missing Icon")
         return None
 
-    tip = APP_DISPLAY + _t("（单击打开 · 双击换壁纸）",
+    tip = APP_DISPLAY + _t(" · 公开版", " · Public") + _t("（单击打开 · 双击换壁纸）",
                            " (Click to open · Double-click for next)")
     tip_fn = getattr(cb, "tooltip_text", None)
     if callable(tip_fn):
@@ -524,7 +524,7 @@ def _setup_tray(service):
                 tip = dyn
         except Exception:
             pass
-    service.icon = TrayIcon(APP_DISPLAY, icon_img, tip, menu)
+    service.icon = TrayIcon(APP_NAME, icon_img, tip, menu)
     service._last_tip = tip
     if not service._start:
         return service.icon

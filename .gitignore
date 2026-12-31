@@ -1,56 +1,50 @@
-# User data, credentials and backups
+# 数据目录（settings.json 存 Pexels/Unsplash KEY，绝不能入库）
 data/
-src/data/
 backup/
+# 用户数据备份（与上面的 backup/ 是两回事：那是代码备份，这是 %APPDATA% 整份拷贝，
+# 含 app.log + 真实缩略图。2026-10-04 评审实测：漏配时 git add -A 会把 22MB
+# 用户数据提交入库）
 backups/
-settings.json
-settings.json.*
-library_state.json
-library_state.json.*
 
-# Secrets and local environment
-.env
-.env.*
-*.pem
-*.key
-*.p12
-*.pfx
+# PyInstaller 构建产物
+src/dist/
+src/build/
+src/*.spec
+
+# onedir 摊平产物（_internal 约 70MB，由打包脚本生成）
+_internal/
+
+# EXE
+*.exe
 
 # Python
-.venv/
-venv/
-env/
 __pycache__/
-*.py[cod]
+*.pyc
+*.pyo
 *.pyd
-.pytest_cache/
-.ruff_cache/
-.mypy_cache/
-.coverage
 
-# Packaging and generated files
-_internal/
-dist/
-build/
-*.exe
-*.spec
-_old*/
-*_old_*/
-_zz_trash_tmp*/
-
-# Logs, temporary files and internal reports
+# 临时
 *.log
 *.tmp
-*.tmp.*
 *.bak
-*.lock
-test_log.txt
-审查报告_*/
-代码审查报告_*.md
 
-# OS and editors
-.DS_Store
-Thumbs.db
-desktop.ini
-.idea/
-.vscode/
+# 打包时为绕过 COLLECT 批量删保护而移开的旧产物（2026-10-06 起）
+# 具体目录名带时间戳（dist_old_210810 / build_old_210810 …），用通配覆盖
+_old*/
+*_old_*/
+src/*_old_*/
+
+# 删除重试的暂存目录（2026-10-08）：清理 _internal_old_* 时，先把删不掉的
+# 二进制移出原路径再删；移出的暂存区若残留，绝不能入库。
+_zz_trash_tmp*/
+
+# PyInstaller spec（路径含绝对机器信息，且每次打包都会重生成）
+*.spec
+src/*.spec
+
+# Public edition runtime data / credentials and generated artifacts
+public_data/
+*.zip
+.env
+.env.*
+third_party_source/**/__pycache__/

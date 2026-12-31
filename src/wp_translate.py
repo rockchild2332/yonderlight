@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""中英搜索词典、在线释义与作品导览短句双向翻译模块。"""
+"""Public edition: offline search dictionary only; no external translation requests."""
 from collections import OrderedDict
 import json
 import re
@@ -89,49 +89,16 @@ def cn_translate_query(q):
 
 
 def en_via_translate_api(q):
-    """未知中文词兜底调用有道免费字典取英文名词释义。"""
-    try:
-        src_mod = sys.modules.get("wp_sources")
-        if src_mod is not None and hasattr(src_mod, "http_get"):
-            getter = src_mod.http_get
-        else:
-            from wp_net import http_get as getter
-        raw = getter(
-            f"https://dict.youdao.com/jsonapi?q={urllib.parse.quote(q.strip())}",
-            timeout=8, retries=1,
-        )
-        d = json.loads(raw.decode("utf-8", "replace"))
-        for entry in d.get("simple", {}).get("ec", {}).get("word", []):
-            for tr in entry.get("trans", []):
-                if tr.get("pos") == "n":
-                    en = (tr.get("accept") or [""])[0].split(".")[0].strip()
-                    if en and re.fullmatch(r"[A-Za-z][A-Za-z\s-]{0,28}", en):
-                        return en.lower()
-        return ""
-    except Exception:
-        return ""
+    """External translation is intentionally unavailable in the public edition."""
+    return ""
 
 
 def _theme_en_query(q, translate_api=None):
-    """将搜索词转为英文检索词；默认路径缓存有效译文，翻译失败不负缓存。"""
+    """Keep offline known terms; pass unknown native words unchanged to Commons."""
     q = (q or "").strip()
-    src_mod = sys.modules.get("wp_sources")
-    cache = getattr(src_mod, "_EN_QUERY_CACHE", _EN_QUERY_CACHE) if src_mod is not None else _EN_QUERY_CACHE
-    if translate_api is None and q in cache:
-        return cache[q]
     en_q = cn_translate_query(q)
     if en_q.startswith("wallpaper ") and q and any(ord(c) > 127 for c in q):
-        default_api = (getattr(src_mod, "en_via_translate_api", en_via_translate_api)
-                       if src_mod is not None else en_via_translate_api)
-        api = translate_api if translate_api is not None else default_api
-        api_en = api(q)
-        if api_en:
-            if translate_api is None:
-                cache[q] = api_en
-            return api_en
-        return en_q
-    if translate_api is None:
-        cache[q] = en_q
+        return q
     return en_q
 
 
@@ -170,12 +137,9 @@ def get_cached_caption(text, target_lang):
 
 
 def _caption_http_get(url, timeout):
-    src_mod = sys.modules.get("wp_sources")
-    if src_mod is not None and hasattr(src_mod, "http_get"):
-        getter = src_mod.http_get
-    else:
-        from wp_net import http_get as getter
-    return getter(url, timeout=max(0.4, float(timeout)), retries=0)
+    """Prevent legacy callers from submitting captions to external services."""
+    from wp_public_policy import PublicTransportBlocked
+    raise PublicTransportBlocked("Online translation is disabled")
 
 
 def _parse_youdao_caption(raw_bytes):
@@ -216,36 +180,5 @@ def _parse_mymemory_caption(raw_bytes):
 
 
 def translate_caption(text, target_lang):
-    """线程安全中英双向短句翻译（256 条 LRU 缓存，2.5s 短超时，失败静默返回空串）。"""
-    key = _norm_caption_key(text, target_lang)
-    if key is None:
-        return ""
-    cached = get_cached_caption(key[0], key[1])
-    if cached:
-        return cached
-
-    src_text, tgt = key
-    q = urllib.parse.quote(src_text)
-    yd_type = "EN2ZH_CN" if tgt == "zh" else "ZH_CN2EN"
-    mm_pair = "en|zh-CN" if tgt == "zh" else "zh-CN|en"
-    providers = (
-        (f"https://fanyi.youdao.com/translate?&doctype=json&type={yd_type}&i={q}",
-         _parse_youdao_caption),
-        (f"https://api.mymemory.translated.net/get?q={q}&langpair={urllib.parse.quote(mm_pair)}",
-         _parse_mymemory_caption),
-    )
-
-    deadline = time.monotonic() + _CAPTION_TIMEOUT
-    for url, parser in providers:
-        rem = deadline - time.monotonic()
-        if rem < 0.35:
-            break
-        try:
-            raw = _caption_http_get(url, timeout=min(_CAPTION_TIMEOUT, rem))
-            res = parser(raw)
-            if res:
-                _store_caption_cache(key, res)
-                return res
-        except Exception:
-            continue
-    return ""
+    """No online translation: callers may retain the original caption."""
+    return get_cached_caption(text, target_lang)

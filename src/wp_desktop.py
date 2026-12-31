@@ -27,10 +27,10 @@ _COM_HRESULTS_OF_INTEREST = (_E_ACCESSDENIED, _E_FILE_NOT_FOUND)
 
 _RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 _ENTRY_SCRIPT_NAME = "wallpaper_picker_gui.py"
-_LEGACY_TASK_NAME = "EchoWallpaperStartup"
+_LEGACY_TASK_NAME = "YonderlightPublicStartup"
 _BOOT_GUARD_DELAYS = (2, 4, 8, 15, 25, 40)
 
-_LOCK_PORT_BASE = 48766
+_LOCK_PORT_BASE = 48776
 _LOCK_FILE = os.path.join(DATA_DIR, "instance.lock")
 _single_instance_keepalive = []
 _cleanup_legacy_task_done = False

@@ -11,7 +11,7 @@ from tkinter import filedialog, messagebox
 
 from wp_const import APP_DISPLAY, APP_CREDIT, APP_VERSION, CS, check_wall_dir
 import wp_desktop as _wp_desktop
-from wp_dialogs import _df, _pal, _wscale, open_key_dialog, show_diag_dialog
+from wp_dialogs import _df, _pal, _wscale, show_diag_dialog
 import wp_gallery as _wp_gallery
 import wp_library as _wp_library
 import wp_net as _wp_net
@@ -23,7 +23,6 @@ from wp_widgets import FlatButton, StatusDot
 from wp_controls import RoundedButton, SegmentedControl, MiniStepper, CompactSwitch
 from wp_i18n import t, normalize_lang_mode, display_source_name, display_source_status
 
-_KEY_HINT_FALLBACK = "在 {} 官网申请 API KEY 后粘贴到下方"
 _APPEARANCE_CHOICES = (
     ("light", "白色 · 羊皮纸", "#F7F4ED", "#191817"),
     ("dark", "暗黑 · 黑胶", "#141414", "#C5A059"),
@@ -260,14 +259,10 @@ class SettingsController:
             self._diag_btn.configure(state="disabled")
         self._diag_btn.pack(side="left")
 
-        _, k1_l, k1_r = _section_row(
-            box, _trui("图源开关与 API 密钥", 'Sources & API keys'), _trui("配置 Pexels / Unsplash 密钥，验证通过后自动保存", 'Configure and verify Pexels / Unsplash keys'),
+        _section_row(
+            box, _trui("公开版图源", 'Public edition sources'),
+            _trui("维基共享资源与本地图库；无需 API 密钥", 'Wikimedia Commons and local images; no API keys needed'),
             hairline=False, pady=(int(14 * CS), int(6 * CS)))
-        self._key_summary = app._key_summary = tk.Label(
-            k1_l, text="", bg=pal.win_bg, fg=pal.muted, font=_df(13), anchor="w", justify="left")
-        self._key_summary.pack(anchor="w", pady=(int(2 * CS), 0))
-        _thin_btn(k1_r, _trui("打开配置…", 'Configure…'), self._open_key_dialog).pack(anchor="n")
-        self._refresh_key_summary()
 
         src_box = tk.Frame(box, bg=pal.win_bg)
         src_box.pack(fill="x", pady=(int(4 * CS), 0))
@@ -284,7 +279,7 @@ class SettingsController:
         about_fn = (lambda: app.switch_tab("about")) if hasattr(app, "switch_tab") else (lambda: None)
         FlatButton(foot, text=_trui("关于与快捷键", 'About & shortcuts'), command=about_fn, bg=pal.win_bg, fg=pal.brass,
                    hover_bg=pal.elevated, hover_fg=pal.ink, font=_df(13), padx=6, pady=3).pack(side="right")
-        tk.Label(foot, text=f"{APP_DISPLAY} v{APP_VERSION}", bg=pal.win_bg, fg=pal.muted,
+        tk.Label(foot, text=f"{APP_DISPLAY} · {_trui('公开版', 'PUBLIC EDITION')}  v{APP_VERSION}", bg=pal.win_bg, fg=pal.muted,
                  font=_df(13)).pack(side="right", padx=(0, int(10 * CS)))
         tk.Label(box, text=APP_CREDIT, bg=pal.win_bg, fg=pal.muted, font=_df(11)).pack(anchor="e")
 
@@ -487,14 +482,6 @@ class SettingsController:
         def _work():
             rows, S = [], _wp_sources
 
-            def _probe_thumb(url, who):
-                t0 = time.time()
-                try:
-                    S.http_get(url, timeout=8)
-                    rows.append((_trui(f"缩略图 {who}", f'Thumbnail {who}'), True, f"{time.time() - t0:.1f}s"))
-                except Exception as e:
-                    rows.append((_trui(f"缩略图 {who}", f'Thumbnail {who}'), False, str(e)[:50]))
-
             def _probe(name, fn):
                 t0 = time.time()
                 try:
@@ -513,10 +500,7 @@ class SettingsController:
             except Exception as e:
                 rows.append((_trui("通路", 'Route'), False, str(e)[:50]))
 
-            _probe_thumb("https://picsum.photos/id/640/640/360", "Picsum")
-            _probe(_trui("Bing 归档", 'Bing archive'), lambda: len(S.bing_search_items("山")))
-            _probe_thumb("https://www.bing.com/th?id=OHR.FrostySquirrel_EN-US5169660143_640x360.jpg", "Bing")
-            _probe("SkyPixel", lambda: len(S.skypixel_search("mountain", n=8)))
+            _probe("Wikimedia Commons", lambda: len(S.source_search("w", "mountain", n=3, page=1)))
             ld = app.st.get("local_dir", "")
             if ld and os.path.isdir(ld):
                 _probe(_trui("本地库", 'Local archive'), lambda: len(S.local_scan(ld, n=8)))
@@ -765,14 +749,11 @@ class SettingsController:
             dot.pack(side="left", padx=(0, int(8 * CS)))
             self._src_dots[p] = dot
             tk.Label(row, text=display_source_name(name), bg=row_bg, fg=pal.ink, font=_df(13), anchor="w").pack(side="left")
-            if s.get("needs_key"):
-                tk.Label(row, text="KEY", bg=row_bg, fg=pal.muted, font=_df(12)).pack(
-                    side="left", padx=(int(6 * CS), 0))
             sw = CompactSwitch(row, value=bool(on_map.get(p, True)), bg=row_bg,
                                command=lambda pp=p: self._toggle_src(pp))
             sw.pack(side="right")
             if s.get("in_mix") or s.get("in_theme"):
-                def_w = {"p": 24, "b": 14}.get(p, 18 if s.get("needs_key") else 36)
+                def_w = 36
                 init_w = _quiet(int, w_map.get(p, def_w))
                 wv = tk.IntVar(value=max(0, min(60, def_w if init_w is None else init_w)))
                 sp = MiniStepper(row, variable=wv, from_=0, to=60, step=2, width=86, bg=row_bg)
@@ -835,83 +816,13 @@ class SettingsController:
         app.status_var.set(_trui(f"图源 {p} 已{'停用' if not on else '启用'}（下次加载自动融合时生效）", f"Source {p} {('disabled' if not on else 'enabled')} (effective on next load)"))
 
     def _refresh_key_summary(self):
-        srcs, lines = self.app.st.get("sources") or {}, []
-        for s in _wp_sources.SOURCES.values():
-            if not s.get("needs_key"):
-                continue
-            p, name = s["prefix"], s["name"]
-            raw = srcs.get(p)
-            key = str((raw.get("key", "") if isinstance(raw, dict) else raw) or "").strip()
-            if not key:
-                lines.append(_trui(f"· {name}：未配置", f'· {name}: Not configured'))
-                continue
-            st = display_source_status((_quiet(s["status_fn"]) if s.get("status_fn") else None) or _trui("已配置", 'Configured'))
-            mask = f"{key[:4]}…{key[-4:]}" if len(key) > 12 else "…"
-            lines.append(t(f"· {name}：{mask}   {st}", f"· {name}: {mask}   {st}"))
-        lbl = self._get("_key_summary")
-        if lbl is not None:
-            _quiet(lbl.configure, text="\n".join(lines) if lines else _trui("本版本无需 API KEY", 'No API key needed'), fg=_pal().muted)
+        """Compatibility no-op: the public edition has no credential fields."""
 
     def _open_key_dialog(self, prefix=None):
-        """打开 API KEY 弹窗（内含 test_btn「测试连接」，测试连接通过后才能保存）。"""
-        app = self.app
-        kv = getattr(app, "_key_verified", None)
-        if not isinstance(kv, dict):
-            kv = self._key_verified
-        open_key_dialog(
-            app.root, prefix, get_st=lambda: app.st, key_verified=kv, post_ui=app._ui,
-            commit_key=self._commit_key,
-            on_saved=lambda sname, cleared=False: (
-                app.status_var.set(_trui(f"{sname} KEY 已移除，该源已停用", f'{sname} key removed; source disabled') if cleared else _trui(f"{sname} KEY 已保存，即时生效", f'{sname} key saved')),
-                self._refresh_key_summary()),
-            sources=_wp_sources.SOURCES, verify_key=_wp_sources.verify_key,
-            key_hint_fallback=t(_KEY_HINT_FALLBACK, "Get an API key from {} and paste it below"))
+        return False
 
     def _commit_key(self, prefix, value):
-        app, srcs = self.app, self.app.st.get("sources")
-        snapshot = copy.deepcopy(srcs if isinstance(srcs, dict) else {})
-        v, old_cfg = (value or "").strip(), snapshot.get(prefix)
-        old = old_cfg.get("key", "") if isinstance(old_cfg, dict) else str(old_cfg or "")
-        new_srcs = copy.deepcopy(snapshot)
-        prev = new_srcs.get(prefix)
-        if v:
-            cfg = dict(prev) if isinstance(prev, dict) else {}
-            cfg["key"] = v
-            new_srcs[prefix] = cfg
-        elif isinstance(prev, dict):
-            cfg = {k: val for k, val in prev.items() if k != "key"}
-            if cfg:
-                new_srcs[prefix] = cfg
-            else:
-                new_srcs.pop(prefix, None)
-        else:
-            new_srcs.pop(prefix, None)
-        app.st["sources"] = new_srcs
-        if app.save() is False:
-            app.st["sources"] = snapshot
-            return False
-        if str(old or "") != v:
-            mod = {"x": ("wp_source_pexels", "px_reset"), "n": ("wp_source_unsplash", "us_reset")}.get(prefix)
-            if mod:
-                _quiet(lambda m=mod: getattr(__import__(m[0]), m[1])())
-        self._refresh_src_status()
-        app._build_chips()
-        return True
+        return False
 
     def _save_api_keys(self, silent=False):
-        app, ok_all, changed = self.app, True, []
-        for p, ent in (getattr(app, "_key_rows", None) or {}).items():
-            if self._commit_key(p, ent.get()):
-                changed.append(p)
-            else:
-                ok_all = False
-        if not silent:
-            if ok_all:
-                app.status_var.set(_trui("API KEY 已保存，即时生效", 'API key saved'))
-                for p in changed:
-                    fn = (_wp_sources.SOURCES.get(p) or {}).get("probe_fn")
-                    if fn and _wp_sources._source_key(p):
-                        _quiet(fn)
-            else:
-                app.status_var.set(self._settings_block_text(_trui("⚠ KEY 保存失败，请检查磁盘/权限后重试", '⚠ Key save failed. Check disk and permissions.')))
-        return ok_all
+        return False

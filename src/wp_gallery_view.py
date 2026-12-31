@@ -11,6 +11,7 @@ from wp_const import CS
 from wp_dialogs import _alive, _df, _pal, open_hidden_dialog, open_tag_dialog
 import wp_gallery as _wp_gallery
 import wp_library as _wp_library
+from wp_provenance import verified_provenance
 from wp_net import log
 from wp_widgets import FlatButton
 
@@ -301,7 +302,7 @@ class GalleryController:
             return
         hid = app.st.get("hidden_sids")
         hidden_n = len(hid) if isinstance(hid, list) else 0
-        offline_n = len(_wp_gallery.offline_needed(app.st))
+        offline_n = sum(not it.get("_offline") or it.get("_invalid_offline") for it in _wp_library.favorite_items(app.st))
         tb.refresh(tags, tag, hidden_n, offline_n)
         self._sync_vinyl_ambient()
 
@@ -382,9 +383,14 @@ class GalleryController:
 
     def retry_offline_pins(self):
         app = self.app
-        needed = _wp_gallery.offline_needed(app.st)
+        rows = _wp_library.favorite_items(app.st)
+        needed = [it for it in rows if not it.get("_offline")]
+        invalid = sum(bool(it.get("_invalid_offline")) for it in rows)
         if not needed:
-            app.status_var.set(_trui("收藏都已离线保存", 'All favorites saved offline'))
+            text = (_trui(f"有 {invalid} 张离线副本无法验证，请重新发现并收藏原图",
+                         f"{invalid} offline copies need verification. Rediscover and favorite the originals.")
+                    if invalid else _trui("收藏都已离线保存", 'All favorites saved offline'))
+            app.status_var.set(text)
             return
         stats = app._queue_pin_items(needed)
         note = _wp_gallery.pin_batch_note(stats)
@@ -545,6 +551,7 @@ class GalleryController:
                 "thumb": item.get("thumb", ""), "full": item.get("full", ""),
                 "thumb_fb": item.get("thumb_fb", ""),
                 "w": item.get("w", 0), "h": item.get("h", 0), "at": time.time(),
+                **verified_provenance(item),
             }
             added = True
         if not app._save_ok():

@@ -27,26 +27,16 @@ def assert_raises(expected, func):
 
 with tempfile.TemporaryDirectory(prefix="wp_2203_eng_") as td:
     os.environ["APPDATA"] = os.environ["WP_DATA_DIR"] = td
-    for mod, prefix, handler in (("wp_source_bing", "b", "bing_random_items"),
-                                 ("wp_source_picsum", "p", "picsum_discover"),
-                                 ("wp_source_skypixel", "k", "skypixel_random_items")):
-        code = (f"import {mod} as provider; import wp_sources as sources; "
-                f"assert sources.SOURCES[{prefix!r}]['random_fn'] is provider.{handler}")
-        out = subprocess.run([sys.executable, "-B", "-c", code], cwd=SRC,
-                             env=os.environ.copy(), capture_output=True, text=True, timeout=20)
-        assert out.returncode == 0, (mod, out.stderr)
-    print("PASS each provider imports independently, then resolves identical registry handler")
-
+    code = "import wp_source_commons as provider; import wp_sources as sources; assert sources.SOURCES['w']['random_fn'] is provider.commons_random; assert set(sources.SOURCES)=={'w','l'}"
+    out = subprocess.run([sys.executable, '-B', '-c', code], cwd=SRC, env=os.environ.copy(), capture_output=True, text=True, timeout=20)
+    assert out.returncode == 0, out.stderr
+    print('PASS Commons provider independent import and registry contract')
     import wp_sources as sources
-    import wp_source_picsum as picsum
     import wp_grid_view as grid
     import wp_filmstrip as film
     import wp_preview_cache as cache
     import wp_interactive_image as images
     from wp_net import RequestCancelled
-    with patch.object(sources, "_safe_int", return_value=246):
-        assert picsum._picsum_item_from_api({"id": "1"})["w"] == 246
-    print("PASS provider shared-state/monkeypatch contract")
 
     # PNG preserves exact RGB, local grid and filmstrip never JPEG encode or use remote SID caches.
     p = Path(td) / "local.png"
@@ -62,7 +52,7 @@ with tempfile.TemporaryDirectory(prefix="wp_2203_eng_") as td:
     controller = grid.GridController(app)
     controller._cur_gen = lambda: 1
     controller.thumb_still_wanted = lambda _card: True
-    mapped = {"sid": "p12", "full": str(p), "_offline": True, "_local_sid": "l12"}
+    mapped = {"sid": "l12", "full": str(p), "_local_sid": "l12"}
     card = SimpleNamespace(_bind_gen=1, _grid_idx=None, item=mapped)
     with patch.object(Image.Image, "save", side_effect=AssertionError("must not encode")),          patch.object(grid, "load_cached_thumb", side_effect=AssertionError("remote cache")) as remote,          patch.object(grid, "http_get", side_effect=AssertionError("remote net")) as net,          patch.object(grid, "atomic_write", side_effect=AssertionError("remote write")) as write,          patch.object(grid, "build_card_normal", return_value=png) as bake,          patch.object(film, "read_active", side_effect=AssertionError("full compressed blob")) as blob:
         controller.load_thumb(mapped, card, gen=1)
