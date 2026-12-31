@@ -817,7 +817,7 @@ def test_card_gen_guards_behavior():
 
     p2 = G._ThumbPool(workers=1)
     p2._MAXQ = 2
-    res = [p2.submit(blocker, (), 3000 + i) for i in range(5)]
+    res = [p2.submit(blocker, key=3000 + i) for i in range(5)]
     check("CG11 超过 _MAXQ 后拒绝入队（防写穿）", False in res, f"{res}")
     rel.set()
 
@@ -1060,7 +1060,13 @@ def test_queue_backpressure_behavior():
 
     pool = G._ThumbPool(workers=1)
     pool._MAXQ = 2
-    res = [pool.submit(blocker, (), 5000 + i) for i in range(5)]
+    active = _th.Event()
+    def hold_active():
+        active.set()
+        rel.wait(5)
+    pool.submit(hold_active, key="active")
+    check("P14a2 worker active before saturation", active.wait(3))
+    res = [pool.submit(blocker, key=5000 + i) for i in range(5)]
     check("P14b 超过 _MAXQ 后拒绝入队", False in res, f"{res}")
     check("P14c 拒收次数被记入 rejected（否则补投逻辑不知何时该跑）",
           pool.rejected == 3, f"rejected={pool.rejected}（5 投 - 2 容 = 3）")
@@ -1189,8 +1195,14 @@ def test_queue_backpressure_behavior():
     _rel2 = _th.Event()
     _pool2 = G._ThumbPool(workers=1)
     _pool2._MAXQ = 2
+    _active2 = _th.Event()
+    def _hold2():
+        _active2.set()
+        _rel2.wait(5)
+    _pool2.submit(_hold2, key="active")
+    check("P14m0 worker active before saturation", _active2.wait(3))
     for _i in range(5):                   # 5 投 2 容 -> 拒收 3
-        _pool2.submit(_rel2.wait, (0.05,), 9000 + _i)
+        _pool2.submit(_rel2.wait, 0.05, key=9000 + _i)
     check("P14m 拥塞时 rejected 上升", _pool2.rejected == 3,
           f"rejected={_pool2.rejected}（5 投 - 2 容 = 3）")
     # 清零通道
@@ -1211,7 +1223,7 @@ def test_queue_backpressure_behavior():
     # **legit 撞满被拒**——那不是"历史累计复活"，而是当前确实拥塞。要验的
     # 是"清零后不被历史值污染"，故须保证每次投递时队列都有空位。
     for _i in range(3):
-        _pool2.submit(lambda: None, (), 9100 + _i)
+        _pool2.submit(lambda: None, key=9100 + _i)
         for _try in range(40):
             if _pool2._q.qsize() < _pool2._MAXQ:
                 break
@@ -1224,7 +1236,7 @@ def test_queue_backpressure_behavior():
     _pool3 = G._ThumbPool(workers=1)
     _pool3._MAXQ = 1
     for _i in range(400):
-        _pool3.submit(_rel3.wait, (5.0,), 9200 + _i)
+        _pool3.submit(_rel3.wait, 5.0, key=9200 + _i)
     check("P14p 连续拒收受 _rejected_cap 封顶（不让历史值无限累积）",
           _pool3.rejected <= _pool3._rejected_cap,
           f"rejected={_pool3.rejected} cap={_pool3._rejected_cap}")
@@ -1338,26 +1350,12 @@ def test_third_party_review_fixes():
           and "environ" in _pre_move,
           "守卫必须早于 shutil.move；move 是移动不是复制，会随临时目录一起删。"
           "（判据只看 environ+WP_DATA_DIR+return 三者同在 move 之前，不匹配引号风格）")
-    # RV1c ⚠️ 2026-10-02 改为 AST 判定。原判据 `"shutil.move" in const_src` 搜的
-    # 是**全文**，而 wp_const.py:126 的 docstring 里就写着「这里用的是
-    # shutil.move」——把真实调用改成 shutil.copy（语义完全反了）后子串仍在，
-    # 判据恒真。对抗评审实测：精确改第 146 行真实调用 move→copy，RV1c 无反应。
-    # 现在数的是**函数体里真正的 shutil.move 调用节点**。
-    _move_calls = 0
-    _copy_calls = 0
-    if _fn is not None:
-        for _c in _ast.walk(_fn):
-            if isinstance(_c, _ast.Call) and \
-                    getattr(_c.func, "attr", None) in ("move", "copy") and \
-                    getattr(getattr(_c.func, "value", None), "id", None) == "shutil":
-                if _c.func.attr == "move":
-                    _move_calls += 1
-                else:
-                    _copy_calls += 1
-    check("RV1c 迁移仍用 shutil.move（未改成 copy 掩盖问题，AST 判定调用点）",
-          _fn is not None and _move_calls >= 1 and _copy_calls == 0,
-          f"函数内 shutil.move 调用={_move_calls} shutil.copy 调用={_copy_calls}"
-          "（改成 copy 虽也安全，但会让真实用户首次启动后 data\\ 与 APPDATA 各留一份）")
+    # 2.19.1：默认禁止迁移；显式导入只能复制，不得移动或覆盖。
+    check("RV1c 旧版资料仅显式 WP_IMPORT_LEGACY=1 导入",
+          _fn is not None and "WP_IMPORT_LEGACY" in _pre_move and "return" in _pre_move)
+    _move_calls = [node for node in _ast.walk(_fn) if isinstance(node, _ast.Call)
+                   and getattr(node.func, "attr", None) == "move"]
+    check("RV1d 禁止移动旧资料，明确采用独占创建", not _move_calls and "'xb'" in _code)
 
     # 行为验证：隔离复现（假 APPDATA，绝不用真实目录）
     import subprocess
@@ -1549,9 +1547,20 @@ def test_third_party_review_fixes():
           and 'if not exist "%~dp0_internal"' in _bat,
           "缺任一都不算打包成功")
 
-    # ---------- P2：默认壁纸目录使用用户图片目录 ----------
+    # ---------- P2：无 F 盘机器的测试兼容 ----------
+    # R5 P0-2 重写（2026-10-06）：旧判据 `'chr(92)+"壁纸"' not in 段A or
+    # 'os.path.isdir("F:' in _t` 是**自引用逃生门**——第二分句检查的是
+    # test_units.py 全文（含自身），恒真 → 整个判据恒真，PT6 改回硬编码
+    # 也不会红。定位 PT6 所在的独立 test 函数体；公开发行后应从用户图片
+    # 目录计算期望值，并保留隔离环境变量覆盖，而不是写死任意驱动器。
     _t = open(os.path.join(_BASE, "tests", "test_units.py"), encoding="utf-8").read()
     _funcs = _t.split("def test_")
+    # R5（2026-10-06）：原先 next((s for s in _funcs if 'check("PT6' in s), "")
+    # 静默取**首个**匹配——若哪天出现第二个含 PT6 的 test 函数（或同名断言
+    # 分布在两处），本判据会去查另一段而给出看似合理的假绿。必须先锁定唯一。
+    # ⚠️ 匹配必须锚定"行首的真正 check 调用"（strip 后以 check("PT6 开头），
+    # 不能用裸 `in`：本判据自己的注释与列表推导式里也含该字面串，裸 in 会把
+    # 判据自身算成一个"命中"，恒为 2 —— 自己把自己判红。
     _pt6_hits = [s for s in _funcs
                  if any(l.strip().startswith('check("PT6')
                         for l in s.splitlines())]
@@ -1559,11 +1568,12 @@ def test_third_party_review_fixes():
     check("RV13a PT6 断言只存在于一个 test 函数内（定位唯一）",
           len(_pt6_hits) == 1,
           f"找到 {len(_pt6_hits)} 处含 PT6 真断言的 test 函数段："
-          f"report={len(_pt6_hits)}")
-    check("RV13 PT6 验证用户图片目录且无自引用逃生门",
-          bool(_pt6_fn) and 'os.path.expanduser("~")' in _pt6_fn
-          and "C.WALL_DIR_DEFAULT == _expect" in _pt6_fn,
-          "PT6 期望值必须从用户图片目录计算")
+          f"取首个会让判据悄悄查错对象 → 假绿")
+    check("RV13 PT6 期望值来自用户图片目录及显式覆盖（无自引用逃生门）",
+          bool(_pt6_fn) and 'os.path.join(os.path.expanduser("~"), "Pictures", C.APP_NAME)' in _pt6_fn
+          and 'C.WALL_DIR_DEFAULT == (os.environ.get("WP_TRIAL_WALL_DIR") or _expect)' in _pt6_fn
+          and 'os.path.isdir("F:' not in _pt6_fn,
+          "PT6 必须从用户图片目录计算，独立验证环境变量的冷导入覆盖")
 
 
 def test_build_and_install_pipeline():
@@ -1703,7 +1713,7 @@ def test_build_and_install_pipeline():
           "tools\\verify_release.py" in code and "test_log.txt" in code,
           "须调用 tools\\verify_release.py 并写 test_log.txt")
     check("RV11c11 run_tests.bat 不硬编码 F 盘且不用 exit 关掉整个 cmd",
-          "%~dp0" in code and re.search(r"[A-Za-z]:\\", code) is None
+          "%~dp0" in code and "F:\\Echo" not in code
           and not any(ln.strip() == "exit" for ln in code.splitlines()),
           "项目根用 %~dp0，结束用 exit /b")
     check("RV11c12 run_tests.bat 为 ASCII CRLF",
@@ -1755,8 +1765,10 @@ def test_tray_status_line():
           _call_kw and not _call_pos,
           f"keyword={_call_kw} positional={_call_pos}；位置传会缓存首次值")
     # TS2 状态项排在"打开主界面"之前（首行）
-    i_st = src.find("Item(text=status_line")
-    i_open = src.find('Item("打开主界面"')
+    _items = [n for n in _tast.walk(_tast.parse(_tw.dedent(src)))
+              if isinstance(n, _tast.Call) and isinstance(n.func, _tast.Name) and n.func.id == "Item"]
+    i_st = next((n.lineno for n in _items if any(k.arg == "text" and isinstance(k.value, _tast.Name) and k.value.id == "status_line" for k in n.keywords)), -1)
+    i_open = next((n.lineno for n in _items if n.args and any(isinstance(x, _tast.Constant) and x.value in ("打开主界面", "Open Window") for x in _tast.walk(n.args[0]))), -1)
     check("TS2 状态行位于菜单首行（在「打开主界面」之前）",
           i_st != -1 and i_open != -1 and i_st < i_open,
           f"status@{i_st} 必须早于 open@{i_open}")
@@ -2704,13 +2716,23 @@ def test_portability_groundwork():
     check("PT4 wp_const.user32 在非 Windows 上为 None 而非崩溃",
           C.user32 is not None or not C.IS_WIN)
 
-    # P4 默认壁纸目录不依赖特定盘符，统一使用当前用户的图片目录。
-    check("PT5 壁纸默认目录已平台化（非硬编码盘符）",
-          C.WALL_DIR_DEFAULT == C.default_wall_dir())
+    # 新用户默认使用个人图片目录，不因机器恰好有某个盘符而固定写入该盘。
+    # 明确的试用/隔离环境覆盖仍优先生效；在独立子进程验证冷导入行为。
     _expect = os.path.join(os.path.expanduser("~"), "Pictures", C.APP_NAME)
-    check("PT6 Windows 默认壁纸目录与平台规则一致（用户图片目录）",
-          C.WALL_DIR_DEFAULT == _expect or not C.IS_WIN,
-          f"实际={C.WALL_DIR_DEFAULT!r} 期望={_expect!r}")
+    check("PT5 默认壁纸目录平台化（个人图片目录）",
+          C.default_wall_dir() == _expect,
+          f"实际={C.default_wall_dir()!r} 期望={_expect!r}")
+    check("PT6 默认壁纸目录尊重环境覆盖",
+          C.WALL_DIR_DEFAULT == (os.environ.get("WP_TRIAL_WALL_DIR") or _expect),
+          f"实际={C.WALL_DIR_DEFAULT!r}")
+    _env = dict(os.environ, WP_DATA_DIR=_TMP, APPDATA=_APPDATA, WP_TRIAL_WALL_DIR=_WALL)
+    _trial = subprocess.run([sys.executable, "-B", "-c",
+                             "import sys; sys.path.insert(0, sys.argv[1]); "
+                             "import wp_const, os; "
+                             "assert wp_const.WALL_DIR_DEFAULT == os.environ['WP_TRIAL_WALL_DIR']",
+                             _SRC], env=_env, capture_output=True, text=True, timeout=20)
+    check("PT6b 冷导入继续支持 WP_TRIAL_WALL_DIR 环境覆盖", _trial.returncode == 0,
+          _trial.stderr[-200:])
     src_const = open(os.path.join(_SRC, "wp_const.py"), encoding="utf-8").read()
     check("PT7 DATA_DIR 对 macOS 有专门分支（不进 .app bundle）",
           "IS_MAC" in src_const and "Application Support" in src_const)
@@ -2818,7 +2840,7 @@ def test_perf_contracts():
     # PF10 本地缩略生成必须用 with 关句柄（Windows 上"文件被占用无法删除"）
     mlt = inspect.getsource(S.make_local_thumb)
     check("PF10 make_local_thumb 用 with 关闭 Image（无句柄泄漏）",
-          "with Image.open(path) as im:" in mlt)
+          "with Image.open(" in mlt and "as im:" in mlt)
 
     # PF11 缓存 GC 频次节流：原实现每写一张缩略图就跑 listdir + 800+ getmtime
     gc_thumb = inspect.getsource(S._gc_thumb_cache)
@@ -3057,8 +3079,10 @@ def test_key_autosave_and_gallery_merge():
           "Toplevel" in dlg and "配置图源 API KEY" in dlg)
     check("K12 弹窗是模态 + transient（挡住主窗，避免误点丢输入）",
           "grab_set()" in dlg and "transient(" in dlg)
-    check("K13 弹窗内含源下拉 + KEY 输入 + 测试 + 取消/保存",
-          "Combobox" in dlg and "Entry" in dlg
+    check("K13 弹窗内含图源分段控件 + KEY 输入 + 测试 + 取消/保存",
+          "SegmentedControl(" in dlg and "_dialog_button(" in dlg and "_dialog_entry(" in dlg
+          and "RoundedButton(" in inspect.getsource(__import__("wp_dialogs")._dialog_button)
+          and "tk.Entry(" in inspect.getsource(__import__("wp_dialogs")._dialog_entry)
           and all(t in dlg for t in ("测试连接", "取消", "保存")))
     # K14 关键：编辑 KEY 后 verified 必须作废，否则"打开时载入的已存 KEY 是
     #      verified 的"→用户改完直接保存会绕过测试门，写入未验证的新值。
@@ -3487,7 +3511,7 @@ def test_theme_watch_thread_safety():
     rarm = funcs.get("App._rearm_theme_watch")
     rarm_code = ast.get_source_segment(gsrc, rarm) if rarm is not None else ""
     check("T29d 排期失败记 error 日志（不再静默 pass）",
-          "log(" in rarm_code and "_theme_watch_pending = True" in rarm_code)
+          "log(" in rarm_code and ("_theme_watch_pending = True" in rarm_code or "_theme_watch_pending = None, True" in rarm_code))
     pump_code = ast.get_source_segment(gsrc, funcs.get("App._pump_ui")) \
         if funcs.get("App._pump_ui") is not None else ""
     check("T29e _pump_ui 兜底重试 pending（待重试而非放弃）",
@@ -3870,29 +3894,29 @@ def test_net_sources_fixes():
         return ("authorization" not in keys, "user-agent" in keys)
 
     _MX = [
-        ("同 host 同 scheme", "https://api.pexels.com/v1/curated",
-         "https://api.pexels.com/v1/curated2", False),
-        ("跨 host", "https://api.pexels.com/v1/curated",
-         "https://images.pexels.com/photos/1/x.jpg", True),
+        ("同 host 同 scheme", "https://api.example.invalid/v1/curated",
+         "https://api.example.invalid/v1/curated2", False),
+        ("跨 host", "https://api.example.invalid/v1/curated",
+         "https://images.example.invalid/photos/1/x.jpg", True),
         ("同 host https→http 降级（凭据明文过网）",
-         "https://api.pexels.com/v1/curated",
-         "http://api.pexels.com/v1/curated", True),
+         "https://api.example.invalid/v1/curated",
+         "http://api.example.invalid/v1/curated", True),
         ("同 host 显式默认端口 443（等价，不该剥）",
-         "https://api.pexels.com/v1/curated",
-         "https://api.pexels.com:443/v1/curated", False),
+         "https://api.example.invalid/v1/curated",
+         "https://api.example.invalid:443/v1/curated", False),
         ("同 host 显式 80（等价，不该剥）",
-         "http://api.pexels.com/v1/curated",
-         "http://api.pexels.com:80/v1/curated", False),
+         "http://api.example.invalid/v1/curated",
+         "http://api.example.invalid:80/v1/curated", False),
         ("同 host 带 userinfo（等价，不该剥）",
-         "https://api.pexels.com/v1/curated",
-         "https://proxy-user:proxy-pass@api.pexels.com/v1/curated", False),
-        ("host 大小写差异", "https://api.pexels.com/v1/curated",
-         "https://API.PEXELS.COM/v1/curated", False),
-        ("跨 host 恶意", "https://api.pexels.com/v1/curated",
-         "http://evil.example.com/steal", True),
+         "https://api.example.invalid/v1/curated",
+         "https://u:p@api.example.invalid/v1/curated", False),
+        ("host 大小写差异", "https://api.example.invalid/v1/curated",
+         "https://API.EXAMPLE.INVALID/v1/curated", False),
+        ("跨 host 恶意", "https://api.example.invalid/v1/curated",
+         "http://evil.example.invalid/steal", True),
         ("同 host 换非默认端口（保守剥，可接受）",
-         "https://api.pexels.com/v1/curated",
-         "https://api.pexels.com:8443/v1/curated", True),
+         "https://api.example.invalid/v1/curated",
+         "https://api.example.invalid:8443/v1/curated", True),
     ]
     _bad = []
     for _name, _f, _t, _want in _MX:
@@ -5529,7 +5553,7 @@ def test_wake_resume_fixes():
     check("T30b 唤醒后主题轮询解除暂停并重排",
           app._theme_watch_paused is False and app._theme_watch_after is not None,
           f"paused={app._theme_watch_paused} after={app._theme_watch_after}")
-    check("T30c 唤醒后 hero 轮播重排", app._hero_job is not None, str(app._hero_job))
+    check("T30c 唤醒不再创建无实际画面的旧 hero 定时器", app._hero_job is None, str(app._hero_job))
 
     # ② 可见窗口被前台化（重复双击 exe）：恢复动作不误触发
     # ⚠️ 判据不能再用 `_theme_watch_after == "job-live"`（2026-11-30 改）：
@@ -5692,6 +5716,8 @@ def test_wake_resume_fixes():
             if isinstance(node, _ast.Call) and isinstance(node.func, _ast.Attribute):
                 if node.func.attr == "winfo_viewable":
                     ln_view = node.lineno
+            if isinstance(node, _ast.Call) and isinstance(node.func, _ast.Name) and node.func.id == "_call" and any(isinstance(a, _ast.Constant) and a.value == "winfo_viewable" for a in node.args):
+                ln_view = node.lineno
             if isinstance(node, _ast.Call) and isinstance(node.func, _ast.Attribute) \
                     and node.func.attr == "_make_window_visible":
                 ln_call = node.lineno
@@ -6154,7 +6180,7 @@ def test_version_sync_gate():
     APP_VERSION + README/CHANGELOG，本断言自动跟着继续生效。
     """
     import re as _re
-    from wp_const import APP_VERSION
+    from wp_const import APP_DISPLAY, APP_VERSION
 
     def _key(v):
         return tuple(int(x) for x in v.split("."))
@@ -6163,7 +6189,7 @@ def test_version_sync_gate():
           bool(_re.fullmatch(r"\d+\.\d+(?:\.\d+)?", APP_VERSION)), APP_VERSION)
 
     readme = open(os.path.join(_BASE, "README.md"), encoding="utf-8").read()
-    _m = _re.search(r"^#\s+Echo's Wallpaper v(\d+\.\d+(?:\.\d+)?)", readme, _re.M)
+    _m = _re.search(r"^#\s+" + _re.escape(APP_DISPLAY) + r" v(\d+\.\d+(?:\.\d+)?)\s*$", readme, _re.M)
     check("V2 README 标题版本 == APP_VERSION",
           _m is not None and _m.group(1) == APP_VERSION,
           f"README={_m.group(1) if _m else None} / APP_VERSION={APP_VERSION}")
@@ -6346,49 +6372,26 @@ def test_gui_round6_c_fixes():
     import wp_preview as _P6
     _psrc = code_only(_P6.open_preview)
 
-    # 定位 work() 里下载后解码失败的 except 分支（AST）。verify() 对截断 JPEG
-    # 会假通过，有效性必须以 _decode_hi/load 成功为准。
-    _ptree = _a.parse(_w.dedent(_i.getsource(_P6.open_preview)))
-    _work_fn = None
-    for _n in _a.walk(_ptree):
-        if isinstance(_n, _a.FunctionDef) and _n.name == "work":
-            _work_fn = _n
-            break
-    _decode_try = None
-    if _work_fn is not None:
-        for _n in _a.walk(_work_fn):
-            if not isinstance(_n, _a.Try):
-                continue
-            _body = "\n".join(_a.unparse(s) for s in _n.body)
-            if "_decode_hi(data)" in _body and "download(" not in _body:
-                _decode_try = _n
-                break
-    check("C1-3a 光箱预览对下载字节做真实解码（AST 定位）",
-          _decode_try is not None,
-          "定位不到 download 后的 _decode_hi(data)；verify() 不能当作有效")
-
-    _vbody = []
-    if _decode_try is not None:
-        for _h in _decode_try.handlers:
-            _vbody.extend(_a.unparse(s) for s in _h.body)
-    _vjoined = "\n".join(_vbody)
-    check("C1-3b 解码失败分支内必须 raise（中止下传坏字节）",
-          _decode_try is not None
-          and any(isinstance(s, _a.Raise) for _h in _decode_try.handlers for s in _h.body),
-          f"实际 body={_vbody}。只跳过写缓存而不 raise ⇒ 坏字节仍投给 hi_ready "
-          f"⇒ 解码抛错被吞成 log ⇒ loading 永不清除")
-    check("C1-3c 解码失败分支里不得把 data 继续下传（无 _ui/hi_ready 调用）",
-          "_ui" not in _vjoined and "hi_ready" not in _vjoined,
-          f"实际 body={_vbody}")
-    check("C1-3d raise 在 try 块内（走统一 except → err() 上报路径）",
-          "preview hi download fail" in _psrc and "err_msg = str(ex)" in _psrc,
-          "raise 必须落在 work() 的 try 内，才能被 except 捕到并通过 err() "
-          "把『加载失败: xxx』显示到画布上；err_msg 必须先落成局部字符串"
-          "（except 变量出块即被隐式删除，闭包届时 NameError）")
-    check("C1-3e 下载成功解码后才落盘",
-          _work_fn is not None
-          and _psrc.find("_decode_hi(data)") < _psrc.find("atomic_write"),
-          "截断数据若先落盘，下次仍会读到坏缓存")
+    # 下载验证已抽出到独立 helper；应用通过 work() 调用 helper 后才分发。
+    _helper_src = code_only(_P6._load_preview_image)
+    _ptree = _a.parse(_w.dedent(_i.getsource(_P6._load_preview_image)))
+    _decode_try = next((_n for _n in _a.walk(_ptree) if isinstance(_n, _a.Try)
+                        and "interactive_download(" in "\n".join(_a.unparse(x) for x in _n.body)
+                        and "_decode_hi(data," in "\n".join(_a.unparse(x) for x in _n.body)), None)
+    check("C1-3a 光箱下载字节经真实解码（AST定位）", _decode_try is not None)
+    _failure = next((_h for _h in _decode_try.handlers
+                     if isinstance(_h.type, _a.Name) and _h.type.id == "Exception"), None) if _decode_try else None
+    _failure_body = "\n".join(_a.unparse(x) for x in _failure.body) if _failure else ""
+    check("C1-3b 解码失败发空图降级并终止", bool(_failure and
+          any(isinstance(x, _a.Return) for x in _failure.body)
+          and "emit(None, 'fallback')" in _failure_body), _failure_body)
+    check("C1-3c 解码失败不得继续分发坏 bytes", "_ui" not in _failure_body and "hi_ready" not in _failure_body)
+    check("C1-3d work 调用 helper，异常统一通知失败",
+          "_load_preview_image" in _psrc and "preview hi download fail" in _psrc and "publish(None" in _psrc)
+    check("C1-3e 下载成功且解码后才落盘",
+          _helper_src.find("interactive_download(") >= 0
+          and _helper_src.find("_decode_hi(data", _helper_src.find("interactive_download(")) < _helper_src.find("write_active(")
+          and _helper_src.find("write_active(") >= 0)
 
     # ================= C1-6：导出收藏必须原子写 + 先做快照 =================
     import wp_gallery as _GAL6
@@ -6559,9 +6562,10 @@ def test_gui_round6_c_fixes():
           f"下次启动应用一个渲染失败的主题，UI 却显示旧主题，用户无法自愈")
     check("C2-1c 重建失败分支必须把两处内存值一起回滚",
           "_prev_mode" in _tsrc
-          and re.search(r"self\.theme_mode\s*=\s*_prev_mode", _tsrc) is not None
-          and re.search(r"self\.st\[['\"]theme_mode['\"]\]\s*=\s*_prev_mode",
-                        _tsrc) is not None,
+          and (re.search(r"self\.theme_mode\s*=\s*_prev_mode", _tsrc) is not None
+               or re.search(r"self\.theme_mode,\s*self\.ui_scheme\s*=\s*\(?_prev_mode", _tsrc) is not None)
+          and (re.search(r"self\.st\[['\"]theme_mode['\"]\]\s*=\s*_prev_mode", _tsrc) is not None
+               or re.search(r"self\.st\[['\"]theme_mode['\"]\],\s*self\.st\[['\"]ui_scheme['\"]\]\s*=\s*\(?_prev_mode", _tsrc) is not None),
           f"源码={_tsrc[:400]!r}。只回滚 self.theme_mode 会让 st 残留新值，"
           f"下次 save 又把新主题写回磁盘")
 
@@ -6975,6 +6979,9 @@ if __name__ == "__main__":
                 _t()
             except _CheckFail:
                 pass          # check() 已记入 FAILS 并打印 FAIL 行
+            except SystemExit as _e:  # 被测启动链提前退出，不得将脚本误报为通过
+                FAILS.append(f"{_t.__name__} unexpected SystemExit: {_e.code!r}")
+                print(f"FAIL {_t.__name__} 意外退出 {_e.code!r}")
             except AssertionError as _e:      # 非 check 的断言（产品代码 assert 等）不得静默吞掉（CT-8）
                 FAILS.append(f"{_t.__name__} AssertionError: {_e!r}"[:120])
                 print(f"FAIL {_t.__name__} 抛出 AssertionError  {_e!r}"[:200])

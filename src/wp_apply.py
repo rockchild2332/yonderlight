@@ -27,20 +27,22 @@ def fill_size_template(url, w, h):
 def resolve_download_url(item, w, h, *, full_url_fn=None):
     """解析最终下载地址或本地路径。"""
     item = item if isinstance(item, dict) else {}
+    from wp_preview_cache import classify_image_request, local_image_path
     full = str(item.get("full") or "")
-    if full and not full.startswith(("http://", "https://")):
-        return full
-    if full:
-        filled = fill_size_template(full, w, h)
-        if filled:
-            return filled
-    if callable(full_url_fn):
-        return full_url_fn(item, w, h) or ""
-    try:
-        from wp_sources import full_url
-        return full_url(item, w, h) or ""
-    except Exception:
-        return ""
+    url = fill_size_template(full, w, h) if full.startswith(("http://", "https://")) else full
+    if not url:
+        try:
+            if callable(full_url_fn):
+                url = full_url_fn(item, w, h)
+            else:
+                from wp_sources import full_url
+                url = full_url(item, w, h)
+        except Exception:
+            url = ""
+    kind = classify_image_request(item, url)
+    if kind == "local":
+        return local_image_path(item, url)
+    return url if kind == "remote" else ""
 
 
 def _norm(path):

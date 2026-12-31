@@ -18,6 +18,7 @@ _SMOKE_WALL = tempfile.mkdtemp(prefix="wp_smoke_wall_")
 _SMOKE_APPDATA = tempfile.mkdtemp(prefix="wp_smoke_appdata_")
 os.environ["WP_DATA_DIR"] = _SMOKE_DATA
 os.environ["APPDATA"] = _SMOKE_APPDATA
+os.environ["WP_TRIAL_WALL_DIR"] = _SMOKE_WALL
 atexit.register(lambda: shutil.rmtree(_SMOKE_DATA, ignore_errors=True))
 atexit.register(lambda: shutil.rmtree(_SMOKE_WALL, ignore_errors=True))
 atexit.register(lambda: shutil.rmtree(_SMOKE_APPDATA, ignore_errors=True))
@@ -157,6 +158,86 @@ try:
     chk("root.update()", True)
 except Exception as e:
     chk("root.update()", False, repr(e)[:200])
+
+# Cold-start English gate runs the actual App with synthetic data and no HTTP.
+if "--english-smoke" in sys.argv:
+    import wp_i18n as _I_en
+    import wp_sources as _S_en
+    import wp_pages_view as _P_en
+    import wp_theme as _T_en
+    import re as _re_en
+
+    def _texts_en(widget):
+        texts = []
+        try:
+            texts.append(str(widget.cget("text")))
+        except (tk.TclError, AttributeError):
+            pass
+        for child in widget.winfo_children():
+            texts.extend(_texts_en(child))
+        return texts
+
+    def _dialog_en(open_dialog, expected):
+        before = set(root.winfo_children())
+        open_dialog()
+        root.update_idletasks(); root.update()
+        created = [w for w in root.winfo_children() if w not in before and isinstance(w, tk.Toplevel)]
+        labels = sum((_texts_en(w) for w in created), [])
+        chk("English dialog: " + expected, expected in labels, labels[:10])
+        for w in created:
+            w.destroy()
+
+    chk("English cold-start language", _I_en.current_lang() == "en")
+    saved = app.st.get("sources")
+    source = _S_en.SOURCES["x"]
+    old_status = source.get("status_fn")
+    try:
+        app.st["sources"] = {"x": {"key": "test-only-synthetic-alpha"}}
+        source["status_fn"] = lambda: "就绪 45/50"
+        for scheme in ("vinyl", "parchment"):
+            _P_en.set_ui_scheme(app, scheme, toggle_tone=True)
+            chk(scheme + " English UI queue drained", _drain_ui())
+            root.update_idletasks(); root.update()
+            app._refresh_key_summary()
+            summary = str(app._key_summary.cget("text"))
+            chk(scheme + " English settings summary translated and masked",
+                "Ready 45/50" in summary and "Not configured" in summary
+                and not _re_en.search(r"[\u4e00-\u9fff：]", summary)
+                and "test-only-synthetic-alpha" not in summary, summary)
+            chk(scheme + " scheme constructed", _T_en.current_palette().scheme == scheme)
+        for raw, translated in (("冷却中", "Cooldown"), ("限流(1h)", "Rate limit(1h)"),
+                                ("就绪 配额已用尽", "Ready Quota exhausted")):
+            source["status_fn"] = lambda status=raw: status
+            app._refresh_key_summary()
+            summary = str(app._key_summary.cget("text"))
+            chk("English status: " + translated, translated in summary
+                and not _re_en.search(r"[\u4e00-\u9fff：]", summary), summary)
+        _dialog_en(lambda: app._open_key_dialog("x"), "Test connection")
+        _dialog_en(app.sched_rule_add, "Save")
+        ok, msg = _S_en.verify_key("x", "")
+        chk("English API-key validation", not ok and msg == "Enter an API key", msg)
+        old_http = _wp_net.http_get
+        class _Fake401(Exception):
+            code = 401
+        try:
+            def _unauthorized(*_a, **_kw):
+                raise _Fake401()
+            _wp_net.http_get = _unauthorized
+            ok, msg = _S_en.verify_key("x", "test-only")
+            chk("English API-key rejected", not ok and "Invalid or expired API key" in msg, msg)
+            _wp_net.http_get = lambda *_a, **_kw: b"{}"
+            ok, msg = _S_en.verify_key("x", "test-only")
+            chk("English API-key connected", ok and "Connected" in msg, msg)
+        finally:
+            _wp_net.http_get = old_http
+    finally:
+        source["status_fn"] = old_status
+        app.st["sources"] = saved
+    chk("English final UI queue drained", _drain_ui())
+    chk("English no async exceptions", not _ASYNC_ERRORS, _ASYNC_ERRORS)
+    root.destroy()
+    print("\n== ENGLISH RESULT: " + ("ALL PASS" if not fail else "FAILED: " + ", ".join(fail)))
+    sys.exit(0 if not fail else 1)
 
 # 设置页 KEY 行正确性（P0 修复目标）
 chk("settings page exists", hasattr(app, "page_settings"))
@@ -335,13 +416,16 @@ try:
     class _Ev:
         x_root, y_root = 120, 120
     # 在线源项（x=Pexels）：应有 设为壁纸/收藏/打开来源页/复制链接
-    _it_x = {"sid": "x_probe1", "label": "t", "author": "a",
+    _it_x = {"sid": "x1234567", "label": "t", "author": "a",
              "full": "https://x.example/probe.jpg"}
     app.card_menu(_Ev(), _it_x)
     _m1 = _popped[-1] if _popped else []
     chk("右键菜单-在线源四项",
         "设为壁纸" in _m1 and "♥ 收藏" in _m1 and "打开来源页 ↗" in _m1
         and "复制图片链接" in _m1, str(_m1))
+    _it_bad = dict(_it_x, sid="x_probe1")
+    app.card_menu(_Ev(), _it_bad)
+    chk("右键菜单-非法源ID不提供来源跳转", "打开来源页 ↗" not in _popped[-1])
     # 本地项（l 前缀，full=本地路径）：应显示"打开本地文件目录"而非来源页
     _it_l = {"sid": "l_probe", "label": "L", "full": __file__}
     app.card_menu(_Ev(), _it_l)
@@ -351,8 +435,8 @@ try:
     # 已收藏项：收藏按钮文案变"取消收藏"（以 favorites 实时判断，不只看 _fav）
     _it_f = dict(_it_x); _it_f["_fav"] = True
     app.st.setdefault("favorites", [])
-    if "x_probe1" not in app.st["favorites"]:
-        app.st["favorites"].append("x_probe1")
+    if _it_f["sid"] not in app.st["favorites"]:
+        app.st["favorites"].append(_it_f["sid"])
     app.card_menu(_Ev(), _it_f)
     chk("右键菜单-已收藏文案", "取消收藏" in (_popped[-1] if _popped else []),
         str(_popped[-1] if _popped else []))
@@ -639,10 +723,11 @@ except Exception as e:
 
 # ---- E 组：空态引导（#67） ----
 def _find_buttons(rootw, want):
+    from wp_controls import RoundedButton
     out = []
     def _walk(w):
         for c in w.winfo_children():
-            if isinstance(c, gui.FlatButton) and want in c.cget("text"):
+            if isinstance(c, (gui.FlatButton, RoundedButton)) and want in c.cget("text"):
                 out.append(c)
             _walk(c)
     _walk(rootw)
@@ -947,16 +1032,18 @@ try:
     import wp_util as _U_smk
     _pump(90)
     _U_smk.set_window_scale(1.0, root, force=True)
-    root.update_idletasks()
-    _f0 = abs(int(_U_smk.dyn_font(14).cget("size")))
-    _U_smk.set_window_scale(_U_smk.compute_win_scale(2560, 1440, maxed=True), root, force=True)
-    root.update_idletasks(); root.update()
+    _font_ref = _U_smk.dyn_font(14)
+    _f0 = abs(int(_font_ref.cget("size")))
+    _expected_scale = _U_smk.compute_win_scale(2560, 1440, maxed=True)
+    _U_smk.set_window_scale(_expected_scale, root, force=True)
+    # set_window_scale updates named fonts synchronously. Do not pump physical
+    # Configure events for the real (non-maximized) test window before observing it.
     _sc_max = _U_smk.current_win_scale()
-    _f1 = abs(int(_U_smk.dyn_font(14).cget("size")))
+    _f1 = abs(int(_font_ref.cget("size")))
     _U_smk.set_window_scale(1.0, root, force=True)
     root.update_idletasks(); root.update()
     chk("D216-7 最大化 2560x1440 动态缩放与字号放大生效",
-        _sc_max >= 1.25 and _f1 > _f0,
+        _sc_max == _expected_scale and _sc_max >= 1.25 and _f1 > _f0,
         f"scale={_sc_max:.2f} f0={_f0} f1={_f1}")
 except Exception as e:
     chk("D216 双生高定主题切换冒烟", False, repr(e)[:200])
@@ -1193,7 +1280,7 @@ try:
         bool(_src_files217) and not _over_files,
         f"files={len(_src_files217)} over={_over_files}")
     chk("D217-4b 全仓静态架构守卫（0 import*/裸 except/外部 add_consumer/越界 sys.platform/禁用字体）",
-        not _bad_ast and _wp_const.APP_VERSION == "2.17.0",
+        not _bad_ast,
         f"ver={_wp_const.APP_VERSION} bad={_bad_ast[:5]}")
 
     # D217-5：P0 修复 App.rotate_now(from_favs=True, manual=True) 准确透传 _rotate_job
@@ -1498,7 +1585,7 @@ try:
     try:
         _Img217.new("RGB", (240, 160), (30, 120, 90)).save(os.path.join(_p07_dir, "ok.bmp"), "BMP")
         _mk = _sub217.run(["cmd", "/c", "mklink", "/J", _p07_junc, _p07_dir],
-                          capture_output=True, text=True, timeout=10)
+                          capture_output=True, text=True, encoding="oem", errors="replace", timeout=10)
         _t_p07 = time.monotonic()
         _scanned = _LIB217.scan_library(_p07_dir)
         _dt_p07 = time.monotonic() - _t_p07

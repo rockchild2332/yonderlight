@@ -113,9 +113,11 @@ def _px_to_item(it):
             "?auto=compress&cs=tinysrgb")
     raw_desc = str(it.get("alt") or "")
     desc = " ".join(raw_desc.split())[:180]
+    from wp_caption_source import public_page
     return {
         "sid": sid,
         "author": str(it.get("photographer") or "Pexels"),
+        "source_page": public_page({"sid": sid}),
         "thumb": base + "&w=640",
         "full": base + "&w={w}",
         "label": str(it.get("alt") or "Pexels")[:28],

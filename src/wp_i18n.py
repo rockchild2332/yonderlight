@@ -6,6 +6,8 @@ import os
 import queue
 import re
 import threading
+import time
+from collections import OrderedDict
 
 from wp_const import IS_WIN
 
@@ -30,7 +32,12 @@ _CAPTION_POOL_LOCK = threading.Lock()
 _CAPTION_QUEUE = None
 _CAPTION_WORKERS = []
 _CAPTION_MAX_WORKERS = 2
-_CAPTION_QUEUE_MAX = 64
+_CAPTION_QUEUE_MAX = 32
+_CAPTION_PENDING = {}
+_CAPTION_FAILURES = OrderedDict()
+_CAPTION_FOLLOWERS_MAX = 8
+_CAPTION_FAILURE_TTL = 30.0
+_CAPTION_FAILURE_MAX = 128
 
 
 def normalize_lang_mode(mode) -> str:
@@ -316,18 +323,32 @@ def format_item_caption(item: dict, *, lang=None, max_chars: int = 96) -> str:
 
 def _caption_worker(q: queue.Queue):
     while True:
-        task = q.get()
+        key = q.get()
+        translated = ""
         try:
-            raw, tgt, max_chars, on_ready = task
-            tr = _translate_caption(raw, tgt)
-            if tr:
-                cap = _truncate_caption(tr, max_chars)
-                if cap:
-                    on_ready(cap)
+            translated = _translate_caption(*key)
         except Exception:
             pass
         finally:
+            with _CAPTION_POOL_LOCK:
+                callbacks = _CAPTION_PENDING.pop(key, [])
+                if translated:
+                    _CAPTION_FAILURES.pop(key, None)
+                else:
+                    _CAPTION_FAILURES[key] = time.monotonic()
+                    _CAPTION_FAILURES.move_to_end(key)
+                    while len(_CAPTION_FAILURES) > _CAPTION_FAILURE_MAX:
+                        _CAPTION_FAILURES.popitem(last=False)
             q.task_done()
+        if translated:
+            for max_chars, on_ready in callbacks:
+                try:
+                    cap = _truncate_caption(translated, max_chars)
+                    if cap:
+                        on_ready(cap)
+                except Exception:
+                    pass
+        callbacks, on_ready = [], None
 
 
 def _ensure_caption_pool() -> queue.Queue:
@@ -355,28 +376,64 @@ def resolve_item_caption_async(item: dict, on_ready, *, lang=None, max_chars: in
     if not callable(on_ready) or not isinstance(item, dict):
         return False
     tgt = _resolve_lang(lang)
+    # 本地图库及私人文件名不发送第三方翻译服务。
+    full = str(item.get("full") or "")
+    if (str(item.get("sid") or "").startswith("l") or item.get("local_path")
+            or item.get("_local_sid") or item.get("_offline") or item.get("_src") == "mine"
+            or any(item.get(k) and not str(item[k]).startswith(("https://", "http://")) for k in ("thumb", "thumb_fb"))
+            or (full and not full.startswith(("https://", "http://")))):
+        return False
     raw = clean_item_desc(item)
     if not raw or not _needs_translation(raw, tgt):
         return False
     if _get_cached_caption(raw, tgt):
         return False
 
+    key = (raw[:320], tgt)
     q = _ensure_caption_pool()
-    payload = (raw, tgt, max_chars, on_ready)
-    try:
-        q.put_nowait(payload)
-        return True
-    except queue.Full:
+    with _CAPTION_POOL_LOCK:
+        failed_at = _CAPTION_FAILURES.get(key)
+        if failed_at is not None and time.monotonic() - failed_at < _CAPTION_FAILURE_TTL:
+            return False
+        if key in _CAPTION_PENDING:
+            listeners = _CAPTION_PENDING[key]
+            if len(listeners) >= _CAPTION_FOLLOWERS_MAX:
+                listeners.pop(0)
+            listeners.append((max_chars, on_ready))
+            return True
+        _CAPTION_PENDING[key] = [(max_chars, on_ready)]
         try:
-            q.get_nowait()
-            q.task_done()
-        except queue.Empty:
-            pass
-        try:
-            q.put_nowait(payload)
+            q.put_nowait(key)
             return True
         except queue.Full:
-            return False
+            try:
+                stale = q.get_nowait()
+                q.task_done()
+                _CAPTION_PENDING.pop(stale, None)
+            except queue.Empty:
+                pass
+            try:
+                q.put_nowait(key)
+                return True
+            except queue.Full:
+                _CAPTION_PENDING.pop(key, None)
+                return False
 
 
-set_lang("auto")
+def display_source_name(name):
+    raw = str(name or "")
+    return t(raw, {"本地": "Local", "本地图库": "Local archive", "Bing 每日": "Bing Daily", "必应每日": "Bing Daily"}.get(raw, raw))
+
+
+def display_source_status(text):
+    raw = str(text or "")
+    if not is_en():
+        return raw
+    for zh, en in (("未配置", "Not configured"), ("未启用", "Disabled"),
+                   ("已停用", "Disabled"), ("未知源", "Unknown source"),
+                   ("就绪", "Ready"), ("配额已用尽", "Quota exhausted"), ("限流", "Rate limit"),
+                   ("冷却中", "Cooldown"), ("冷却", "Cooldown"),
+                   ("张", " images"), ("剩余", "Remaining"), ("分钟", "min"),
+                   ("秒", "s"), ("小时", "h"), ("本地", "Local")):
+        raw = raw.replace(zh, en)
+    return raw

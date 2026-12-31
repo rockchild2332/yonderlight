@@ -44,12 +44,14 @@ _SK_FAIL_EPOCH = 0
 
 THUMB_SRC_W, THUMB_SRC_H = 640, 360
 THUMB_CACHE_MAX = 800
+THUMB_CACHE_BYTES = 256 * 1024 * 1024
 AUTO_WALL_MAX = 40
 _GC_PENDING = 0
 _GC_EVERY = 50
 _GC_LOCK = threading.Lock()
 PREVIEW_CACHE = os.path.join(DATA_DIR, "preview")
 PREVIEW_CACHE_MAX = 30
+PREVIEW_CACHE_BYTES = 256 * 1024 * 1024
 
 from wp_translate import (
     _CN_EN,
@@ -286,13 +288,14 @@ def _format_quota_snap(d):
 def verify_key(prefix, key):
     """同步检测 API KEY 有效性，隔离配额捕获、不写入冷却状态且不污染全局 RATE_LIMITS。"""
     import wp_net
+    from wp_i18n import t
     key = (key or "").strip()
     if not key:
-        return False, "还没填 KEY"
+        return False, t("还没填 KEY", "Enter an API key")
     src = SOURCES.get(prefix) or {}
     spec = src.get("key_verify")
     if not spec:
-        return False, "该源不支持连接测试"
+        return False, t("该源不支持连接测试", "This source does not support connection testing")
     url, host = spec
     auth = (src.get("key_auth") or "header").lower()
     quote_plus = getattr(urllib.parse, "quote_plus", lambda s: s)
@@ -307,26 +310,27 @@ def verify_key(prefix, key):
         with wp_net.capture_rate_isolated() as probe_rate:
             wp_net.http_get(full, timeout=14, retries=0, headers=hdrs)
         q = _format_quota_snap(probe_rate.get(host))
-        return True, ("连接成功" + (f" · 配额 {q.strip()}" if q else ""))
+        q = t(q, "exhausted") if "配额已用尽" in q else q
+        return True, (t("连接成功", "Connected") + (t(f" · 配额 {q.strip()}", f" · Quota {q.strip()}") if q else ""))
     except Exception as e:
         msg = re.sub(r"client_id=[^&\s]+", "client_id=***", str(e))
         low = msg.lower()
         code = _http_status_code(e)
         if code in (401, 403):
             if code == 403 and "pexels" in host:
-                return False, "Pexels 配额已用尽（403 限流，按小时恢复），稍后再试"
+                return False, t("Pexels 配额已用尽（403 限流，按小时恢复），稍后再试", "Pexels quota exhausted (403). Try again later.")
             if code == 403:
                 if "unsplash" in host:
-                    return False, "Unsplash 配额已用尽（403 限流，按小时恢复），稍后再试"
-                return False, "无权访问该源（403）"
-            return False, "KEY 无效或已过期（401）"
+                    return False, t("Unsplash 配额已用尽（403 限流，按小时恢复），稍后再试", "Unsplash quota exhausted (403). Try again later.")
+                return False, t("无权访问该源（403）", "Access denied (403)")
+            return False, t("KEY 无效或已过期（401）", "Invalid or expired API key (401)")
         if code == 429:
-            return False, "配额已用尽（429），等下再试"
+            return False, t("配额已用尽（429），等下再试", "Quota exhausted (429). Try again later.")
         if any(k in low for k in ("timeout", "timed out", "ssl", "eof",
                                   "getaddrinfo", "10060", "tunnel", "refused",
                                   "connection", "unreachable", "10061")):
-            return False, f"连不上 {host}，检查网络/代理设置"
-        return False, f"连接失败：{msg[:80]}"
+            return False, t(f"连不上 {host}，检查网络/代理设置", f"Cannot reach {host}. Check network or proxy settings.")
+        return False, t("连接失败，请检查密钥、网络或稍后重试", "Connection failed. Check the key or network and try again.")
 
 
 def quota_suffix(host):
@@ -621,10 +625,16 @@ def source_page_url(item):
     """按 sid 前缀返回可打开的来源页 URL 或本地路径。"""
     sid = str(item.get("sid", ""))
     try:
-        if sid.startswith("x"):
-            return f"https://www.pexels.com/photo/{sid[1:]}/"
-        if sid.startswith("n"):
-            return f"https://unsplash.com/photos/{sid[1:]}"
+        from wp_preview_cache import classify_image_request, local_image_path
+        url = full_url(item, 1920, 1200)
+        kind = classify_image_request(item, url)
+        if kind == "local":
+            return local_image_path(item, url)
+        if kind == "missing_local":
+            return ""
+        if sid.startswith(("p", "x", "n")):
+            from wp_caption_source import original_page
+            return original_page(item)
         if sid.startswith("c"):
             return f"https://commons.wikimedia.org/wiki/File:{sid[1:]}"
         if sid.startswith("l"):
@@ -685,7 +695,7 @@ def thumb_path(sid):
     s = str(sid)
     if not _re.match(r"^[a-z][A-Za-z0-9_.\-]{0,63}\Z", s) or ".." in s:
         raise ValueError(f"非法 sid（拒绝落盘）: {sid!r}")
-    p = os.path.join(THUMB_CACHE, s + "@640.jpg")
+    p = os.path.join(THUMB_CACHE, s + "@640-v222.jpg")
     if os.path.commonpath([os.path.abspath(THUMB_CACHE),
                            os.path.abspath(p)]) != os.path.abspath(THUMB_CACHE):
         raise ValueError(f"sid 越界（拒绝落盘）: {sid!r}")
@@ -695,27 +705,33 @@ def thumb_path(sid):
 def load_cached_thumb(sid):
     p = thumb_path(sid)
     try:
-        if os.path.exists(p) and os.path.getsize(p) > 0:
+        if os.path.exists(p) and 0 < os.path.getsize(p) <= 2 * 1024 * 1024:
             with open(p, "rb") as f:
-                return f.read()
+                data = f.read(2 * 1024 * 1024 + 1)
+                return data if len(data) <= 2 * 1024 * 1024 else None
     except OSError:
         return None
     return None
 
 
 def make_local_thumb(path, sid):
-    """本地生成 640 宽缩略 JPEG 并原子落盘（按 EXIF 方向归正），直接返回内存字节。"""
+    """本地生成缩略 JPEG。sid=None 时仅返回内存字节，不污染远端共享缓存。"""
     try:
-        with Image.open(path) as im:
+        from wp_interactive_image import check_preview_pixels
+        from wp_preview_cache import read_active
+        with Image.open(io.BytesIO(read_active(path, None))) as im:
+            check_preview_pixels(im)
+            im.draft("RGB", (THUMB_SRC_W, THUMB_SRC_H * 2))
             fixed = ImageOps.exif_transpose(im)
             fixed.thumbnail((THUMB_SRC_W, THUMB_SRC_H * 2))
             img = fixed if fixed.mode in ("RGB", "L") else fixed.convert("RGB")
             buf = io.BytesIO()
             img.save(buf, "JPEG", quality=82)
             raw = buf.getvalue()
-        dst = thumb_path(sid)
-        with atomic_write(dst) as f:
-            f.write(raw)
+        if sid is not None:
+            dst = thumb_path(sid)
+            with atomic_write(dst) as f:
+                f.write(raw)
         return raw
     except Exception as e:
         log(f"local thumb fail {path}: {e}")
@@ -731,10 +747,12 @@ def _gc_thumb_cache():
         if _GC_PENDING < _GC_EVERY:
             return
         _GC_PENDING = 0
-        names = os.listdir(THUMB_CACHE)
-        files = [os.path.join(THUMB_CACHE, f) for f in names if f.endswith(".jpg")]
-        _gc_files(files, THUMB_CACHE_MAX)
-        _gc_atomic_tmps(THUMB_CACHE, names)
+        from wp_preview_cache import gc_preview_files
+        import re
+        def named(name):
+            m = re.fullmatch(r"([a-z][A-Za-z0-9_.-]{0,63})@640(?:-v222)?\.jpg", name, re.ASCII)
+            return bool(m and ".." not in m[1])
+        gc_preview_files(THUMB_CACHE, THUMB_CACHE_MAX, THUMB_CACHE_BYTES, accepted=named)
     except Exception:
         pass
     finally:
@@ -756,10 +774,8 @@ def _gc_preview_cache():
     if not _GC_LOCK.acquire(blocking=False):
         return
     try:
-        names = os.listdir(PREVIEW_CACHE)
-        files = [os.path.join(PREVIEW_CACHE, f) for f in names if f.endswith(".jpg")]
-        _gc_files(files, PREVIEW_CACHE_MAX)
-        _gc_atomic_tmps(PREVIEW_CACHE, names)
+        from wp_preview_cache import gc_preview_files
+        gc_preview_files(PREVIEW_CACHE, PREVIEW_CACHE_MAX, PREVIEW_CACHE_BYTES)
     except Exception:
         pass
     finally:

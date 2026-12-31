@@ -12,6 +12,7 @@ if _SMOKE_TEST:
     for _d in (_sd, _sa, _sw):
         os.makedirs(_d, exist_ok=True)
     os.environ["WP_DATA_DIR"], os.environ["APPDATA"] = _sd, _sa
+    os.environ["WP_TRIAL_WALL_DIR"] = _sw
     with open(os.path.join(_sd, "settings.json"), "w", encoding="utf-8") as _sf:
         json.dump({"wall_dir": _sw, "auto_rotate": False, "favorites": []}, _sf)
 
@@ -22,7 +23,7 @@ import wp_rotation_view as _wp_rotation_view, wp_scheduler as _wp_scheduler, wp_
 import wp_settings, wp_settings_view as _wp_settings_view
 import wp_source_pexels, wp_source_unsplash, wp_sources as _wp_sources  # noqa: F401
 import wp_net as _wp_net, wp_render as _wp_render, wp_theme as _wp_theme, wp_tray as _wp_tray, wp_util as _wp_util
-from wp_const import APP_DISPLAY, CS, DATA_DIR, ICO_FILE, WALL_DIR_DEFAULT, check_wall_dir
+from wp_const import APP_DISPLAY, APP_USER_MODEL_ID, CS, DATA_DIR, ICO_FILE, WALL_DIR_DEFAULT, check_wall_dir
 from wp_i18n import t as _t
 from wp_net import http_get, log
 from wp_render import CardSkin, CardView, make_app_icon
@@ -132,8 +133,12 @@ class App:
             self.status_var.set(_t("⚠ 原壁纸目录不可用({old})，本次已改存 {new}", "⚠ Wallpaper folder unavailable ({old}), saving to {new}", old=self._wall_dir_fallback, new=self.wall_dir))
         self._announce_settings_load()
         if self._smoke_test: return
-        for _fn in (self._apply_net_mode, self._setup_tray, self._repair_autostart): _fn()
-        threading.Thread(target=self._cleanup_legacy_task, daemon=True).start()
+        for _fn in (self._apply_net_mode, self._setup_tray): _fn()
+        # Portable or parallel launches must not take over another installation's
+        # registry entry or delete the legacy scheduled task automatically.
+        if "--repair-startup" in sys.argv:
+            self._repair_autostart()
+            threading.Thread(target=self._cleanup_legacy_task, daemon=True).start()
         self.root.after_idle(self._load_first)
         threading.Thread(target=self._bing_archive_job, daemon=True).start()
 
@@ -178,6 +183,8 @@ class App:
         except Exception as e:
             log(f"resume theme re-resolve fail: {e}")
         self._rearm_theme_watch()
+        vinyl = getattr(self, "_vinyl_ctrl_inst", None)
+        if vinyl is not None: _quiet(vinyl.resume_artwork)
 
     def _make_window_visible(self):
         try:
@@ -248,9 +255,10 @@ class App:
         self._update_local_dir_btn()
         self._update_save_dir_btn()
 
-    def rebuild_ui(self, new_theme=None):
-        if _wp_pages_view.rebuild_ui(self, self.theme_mode if new_theme is None else new_theme):
-            gc.collect(1)
+    def rebuild_ui(self, new_theme=None, force=False):
+        rebuilt = _wp_pages_view.rebuild_ui(self, self.theme_mode if new_theme is None else new_theme, force=force)
+        if rebuilt: gc.collect(1)
+        return rebuilt
     def toggle_theme(self): return _wp_pages_view.toggle_theme(self)
     def set_ui_scheme(self, scheme, toggle_tone=False): return _wp_pages_view.set_ui_scheme(self, scheme, toggle_tone=toggle_tone)
 
@@ -267,11 +275,16 @@ class App:
         _wp_i18n.set_lang(norm)
         _quiet(getattr(_wp_render, "clear_hover_bake_cache", lambda: None))
         try:
-            self.rebuild_ui()
+            self.rebuild_ui(force=True)
         except Exception as ex:
             st["ui_lang"] = prev_mode
             _wp_i18n.set_lang(prev_mode)
             _quiet(self.save)
+            _quiet(getattr(_wp_render, "clear_hover_bake_cache", lambda: None))
+            try:
+                self.rebuild_ui(force=True)
+            except Exception as rollback_error:
+                log(f"set_ui_lang: rollback rebuild fail {rollback_error}")
             log(f"set_ui_lang: 重建失败已回滚 {ex}")
             raise
         self._refresh_tray_status()
@@ -806,6 +819,8 @@ class App:
                 _quiet(self._capture_win_geom)
                 if isinstance(self.st, dict) and self.st.get("win_geom") != prev_g: _quiet(self.save)
                 self.anim.pause(); self._hero_timer_pause(); self._theme_watch_pause(); self._pump_pause()
+                vinyl = getattr(self, "_vinyl_ctrl_inst", None)
+                if vinyl is not None: _quiet(vinyl.pause_artwork)
                 self.root.withdraw()
                 _quiet(getattr(_wp_render, "clear_hover_bake_cache", lambda: None))
                 _quiet(self._grid_ctrl.clear_card_pool); _quiet(getattr(_wp_net, "_pool_clear", lambda: None))
@@ -865,7 +880,7 @@ _LOCK_PORT_BASE, _LOCK_FILE, _single_instance_keepalive = (
 
 def main():
     try:
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Echo.EchoesWallpaper")
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID)
     except Exception as e:
         log(f"SetCurrentProcessExplicitAppUserModelID fail {e}")
     minimized = "--minimized" in sys.argv

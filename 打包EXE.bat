@@ -34,8 +34,8 @@ if exist "%PY%" (
     if not errorlevel 1 (set "PY_LAUNCHER=py -3.14") else (set "PY_LAUNCHER=python")
 )
 echo [1/4] checking python launcher...
-%PY_LAUNCHER% -c "import sys" >nul 2>&1
-if errorlevel 1 (
+%PY_LAUNCHER% -c "import sys; assert sys.version_info >= (3,13)" >nul 2>&1
+if not "%ERRORLEVEL%"=="0" (
     echo [FAIL] Python 3.14 launcher not found. Install Python or set the path in this bat.
     if not defined NO_PAUSE pause
     exit /b 1

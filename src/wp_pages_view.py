@@ -1,13 +1,18 @@
 # -*- coding: utf-8 -*-
 """双生主壳装配（羊皮纸灵感墙 ⇄ 黑胶黄铜展厅）、换肤重建与无边框窗口控制器。"""
+from wp_i18n import t as _trui
 import tkinter as tk
+import re
 from tkinter import ttk
 from PIL import ImageTk
 
-from wp_const import APP_AUTHOR, APP_DISPLAY, APP_VERSION, CS
+from wp_const import APP_WORDMARK, APP_NAME_ZH, CS
 from wp_net import log
 from wp_render import make_app_icon
-from wp_search_view import VinylSearchTrigger, build_search_input_row
+from wp_about_view import _build_about_page
+from wp_caption_view import attach_parchment_caption
+from wp_i18n import t, display_source_name
+from wp_search_view import VinylSearchTrigger, build_search_input_row, is_placeholder_text
 import wp_theme as _wp_theme
 import wp_util as _wp_util
 from wp_util import (
@@ -181,6 +186,61 @@ def _bind_drag_bar(bar, host):
     _bind_tree(bar)
 
 
+def _build_parchment_search_status(host, pal):
+    """常规图源计数/加载状态内联展示，重要通知仍走原 Toast。"""
+    row, entry = host._search_row, host.q_entry
+    label = tk.Label(row, bg=pal.win_bg, fg=_wp_theme.lerp_color(pal.muted, pal.win_bg, 0.12),
+                     font=dyn_font(12), bd=0, padx=0, pady=0)
+    host._parchment_search_status = label
+    state = ["", ""]
+
+    def paint(_e=None):
+        width = int(row.winfo_width())
+        font = dyn_font(12)
+        limit = int(width * 0.36) - int(16 * CS)
+        text = next((v for v in state if v and font.measure(v) <= limit), "")
+        if text:
+            label.configure(text=text)
+            if label.winfo_manager() != "pack":
+                label.pack(side="right", padx=(int(12 * CS), 0), before=entry)
+        else:
+            label.pack_forget()
+            label.configure(text="")
+
+    def update(message=None):
+        if message is None:
+            paint()
+            return False
+        state[:] = ["", ""]
+        if getattr(host, "_tab", "mix") == "mix":
+            key = getattr(host, "_src_filter", "all")
+            raw = _wp_sources.SRC_NAMES.get(key, "")
+            source = display_source_name(raw)
+            names = {"多源融合", "Multi-source", "Curated mix"} if key == "all" else ({raw, source} if key in ("b", "p", "k", "l", "x", "n") else set())
+            if key == "k":
+                names.add("天镜")
+            match = re.fullmatch(r"(.+) · ([0-9]+) (?:张|items)", message)
+            if not getattr(host, "_searching", False) and match and match[1] in names:
+                name = t("多源融合", "Curated mix") if key == "all" else source
+                count = t("{n} 张", "{n} items", n=match[2])
+                state[:] = [f"·  {name} · {count}", f"·  {count}"]
+            elif (not getattr(host, "_searching", False) and
+                  message in ({t("正在加载多源融合…", "Loading curated mix…")} if key == "all" else
+                              {t("正在加载 {s}…", "Loading {s}…", s=raw)} if raw else set())):
+                state[:] = [f"·  {message}", t("·  加载中…", "·  Loading…")]
+            elif getattr(host, "_searching", False):
+                src, n, page = getattr(host, "_search_src", ""), len(getattr(host, "_last_items", ())), getattr(host, "_search_page", 1)
+                summary = t("{src} · {n} 张 · 第 {p} 页", "{src} · {n} items · Page {p}", src=src, n=n, p=page)
+                if src and message == summary:
+                    short = t("{n} 张 · 第 {p} 页", "{n} items · Page {p}", n=n, p=page)
+                    state[:] = [f"·  {message}", f"·  {short}"]
+        paint()
+        return bool(state[0])
+
+    host._set_parchment_search_status = update
+    row.bind("<Configure>", paint, add="+")
+
+
 def build_chrome_and_gallery(host):
     """按当前 ui_scheme 构建羊皮纸灵感墙或黑胶黄铜展厅主壳，返回主内容容器。"""
     pal = _wp_theme.current_palette()
@@ -191,7 +251,9 @@ def build_chrome_and_gallery(host):
     host._tb_icon_btns = []
     host._back_wall_btn = None
     host._parchment_search_box = None
-    host._parchment_gallery_hdr = None
+    host._parchment_search_status = host._set_parchment_search_status = None
+    host._parchment_gallery_hdr = host._parchment_caption_bar = host._parchment_caption_lbl = None
+    host._set_parchment_caption = None
     host._vinyl_search_bar = None
     host._vinyl_search_trigger = None
     host._vinyl_search_open = False
@@ -210,14 +272,14 @@ def build_chrome_and_gallery(host):
         tb.pack_propagate(False)
         host.titlebar = tb
 
-        # 左侧品牌铭牌：E C H O · A T E L I E R
+        # 左侧品牌铭牌：YONDERLIGHT · 彼方
         brand = tk.Frame(tb, bg=pal.win_bg)
         brand.pack(side="left", padx=(int(24 * CS), 0))
-        b1 = tk.Label(brand, text="E C H O", bg=pal.win_bg, fg=pal.ink, font=dyn_font(13))
+        b1 = tk.Label(brand, text=APP_WORDMARK, bg=pal.win_bg, fg=pal.ink, font=dyn_font(13))
         b1.pack(side="left")
         b2 = tk.Label(brand, text=" · ", bg=pal.win_bg, fg=pal.brass, font=dyn_font(13))
         b2.pack(side="left")
-        b3 = tk.Label(brand, text="A T E L I E R", bg=pal.win_bg, fg=pal.ink, font=dyn_font(13))
+        b3 = tk.Label(brand, text=APP_NAME_ZH, bg=pal.win_bg, fg=pal.ink, font=dyn_font(13))
         b3.pack(side="left")
 
         # 右侧窗口三键 + 动作微图标 + 清晰「搜索」触发态
@@ -266,8 +328,8 @@ def build_chrome_and_gallery(host):
         nav_center = tk.Frame(tb, bg=pal.win_bg)
         nav_center.place(relx=0.5, rely=0.5, anchor="center")
         for key, label in (
-            ("mix", "EXHIBITION"), ("gallery", "ARCHIVE"),
-            ("rotate", "PLAYBACK"), ("settings", "SYSTEM"),
+            ("mix", t("展厅", "EXHIBITION")), ("gallery", t("馆藏", "ARCHIVE")),
+            ("rotate", t("轮换", "PLAYBACK")), ("settings", t("系统", "SYSTEM")),
         ):
             it = _VinylNavTab(
                 nav_center, label,
@@ -286,9 +348,13 @@ def build_chrome_and_gallery(host):
         tb.pack_propagate(False)
         host.titlebar = tb
 
+        # 羊皮纸保持安静的品牌铭牌；非 mix 页的返回按钮独立呈现。
+        tk.Label(tb, text=f"{APP_WORDMARK} · {APP_NAME_ZH}", bg=pal.win_bg,
+                 fg=pal.muted, font=dyn_font(11)).pack(side="left", padx=(int(24 * CS), 0))
+
         # 左侧轻巧返回按钮（非 mix 页显示），显式标记 _no_drag 防止被顶栏拖拽覆盖
         back_btn = tk.Label(
-            tb, text="← 返回灵感墙", bg=pal.win_bg, fg=pal.muted,
+            tb, text=_trui("← 返回灵感墙", '← Back to Wall'), bg=pal.win_bg, fg=pal.muted,
             font=dyn_font(14), padx=int(12 * CS), pady=int(6 * CS),
             cursor="hand2",
         )
@@ -382,10 +448,11 @@ def build_chrome_and_gallery(host):
     else:
         # 羊皮纸照片墙正上方雅致搜索与微词筛选区（放大镜 + 清除钮 + 1px 呼吸底线）
         sbox = tk.Frame(host.gallery, bg=pal.win_bg)
-        sbox.pack(side="top", fill="x", padx=main_padx, pady=(int(14 * CS), int(12 * CS)))
+        sbox.pack(side="top", fill="x", padx=main_padx, pady=(int(8 * CS), int(10 * CS)))
         host._parchment_search_box = sbox
-        build_search_input_row(sbox, host, pal, font_px=20,
-                               icon_base_px=max(16, int(18 * CS)), line_pady=int(10 * CS))
+        build_search_input_row(sbox, host, pal, font_px=16,
+                               icon_base_px=max(15, int(16 * CS)), line_pady=int(8 * CS))
+        _build_parchment_search_status(host, pal)
         host.chips_row = tk.Frame(sbox, bg=pal.win_bg)
         host.chips_row.pack(fill="x")
 
@@ -393,15 +460,16 @@ def build_chrome_and_gallery(host):
         ghdr = tk.Frame(host.gallery, bg=pal.win_bg)
         host._parchment_gallery_hdr = ghdr
         host.page_title = tk.Label(
-            ghdr, text="私藏灵感", bg=pal.win_bg, fg=pal.ink, font=dyn_font(22),
+            ghdr, text=_trui("私藏灵感", 'Archive'), bg=pal.win_bg, fg=pal.ink, font=dyn_font(22),
         )
         host.page_title.pack(side="left")
         host.undo_btn = FlatButton(
-            ghdr, text="上一张", command=host.undo_wallpaper,
+            ghdr, text=_trui("上一张", 'Previous'), command=host.undo_wallpaper,
             bg=pal.win_bg, fg=pal.muted, hover_bg=pal.elevated,
             hover_fg=pal.ink, font=dyn_font(13), padx=10, pady=4,
         )
         host.undo_btn.pack(side="right")
+        attach_parchment_caption(host)
 
     host.q_entry.bind("<Return>", lambda _e: host.do_search())
     host.q_entry.bind("<FocusIn>", host._q_focus_in)
@@ -477,6 +545,8 @@ def build_chrome_and_gallery(host):
                     host._parchment_search_box.pack_configure(padx=px)
                 if host._parchment_gallery_hdr is not None and host._parchment_gallery_hdr.winfo_manager():
                     host._parchment_gallery_hdr.pack_configure(padx=px)
+                if host._parchment_caption_bar is not None and host._parchment_caption_bar.winfo_manager():
+                    host._parchment_caption_bar.pack_configure(padx=px)
                 if wrap.winfo_manager():
                     wrap.pack_configure(padx=(max(0, px - CARD_PAD), max(0, int(10 * CS) - CARD_PAD)))
             except tk.TclError:
@@ -534,6 +604,9 @@ def build_chrome_and_gallery(host):
             fn = getattr(host, fn_name, None)
             if callable(fn):
                 fn(scale=sc)
+        inline_status = getattr(host, "_set_parchment_search_status", None)
+        if callable(inline_status):
+            inline_status()
         toast_w = getattr(host, "_toast", None)
         if toast_w is not None and hasattr(toast_w, "on_scale_change"):
             try:
@@ -558,7 +631,10 @@ def build_chrome_and_gallery(host):
         def _on_status_write(*_args, _t=toast, _sv=sv):
             try:
                 if _t.winfo_exists():
-                    _t.show(_sv.get())
+                    message = _sv.get()
+                    inline = getattr(host, "_set_parchment_search_status", None)
+                    if not (callable(inline) and inline(message)):
+                        _t.show(message)
             except tk.TclError:
                 pass
 
@@ -587,6 +663,7 @@ def rebuild_ui(host, new_theme, force=False):
 
     keep_tab = getattr(host, "_tab", "mix")
     keep_q = host.q_var.get() if getattr(host, "q_var", None) else ""
+    keep_ph = bool(getattr(host, "_ph_active", False)) or is_placeholder_text(keep_q)
     keep_seen = list(getattr(host, "_seen", []) or [])
     keep_last = list(getattr(host, "_last_items", []) or [])
 
@@ -637,8 +714,7 @@ def rebuild_ui(host, new_theme, force=False):
     host._tab = keep_tab
     host._seen = keep_seen
     host._last_items = keep_last
-    _ph_str = getattr(host, "Q_PLACEHOLDER", "")
-    _has_real_q = bool(keep_q and keep_q != _ph_str)
+    _has_real_q = bool(keep_q and not keep_ph and not is_placeholder_text(keep_q))
     if _has_real_q:
         host.q_var.set(keep_q)
         host._ph_active = False
@@ -669,11 +745,11 @@ def rebuild_ui(host, new_theme, force=False):
         host.anim.resume()
     if hasattr(host, "_hero_timer_reset"):
         host._hero_timer_reset()
-    label = _wp_theme.THEME_MODE_LABELS.get(
-        getattr(host, "theme_mode", target), target
-    )
+    name = getattr(host, "theme_mode", target)
+    label = _wp_theme.THEME_MODE_LABELS.get(name, name)
+    en_label = {"light": "Light · Parchment", "dark": "Dark · Vinyl"}.get(name, name)
     if getattr(host, "status_var", None) is not None:
-        host.status_var.set(f"外观已切到：{label}")
+        host.status_var.set(_trui(f"外观已切到：{label}", f"Appearance: {en_label}"))
     return True
 
 
@@ -823,85 +899,6 @@ class WindowChromeController:
             app._theme_watch_after = None
 
 
-def _build_about_page(host, parent):
-    """构建响应式流体留白 + 1px 发丝线的纯净关于页。"""
-    pal = _wp_theme.current_palette()
-    page = tk.Frame(parent, bg=pal.win_bg)
-    box = tk.Frame(page, bg=pal.win_bg)
-    box.pack(fill="x", padx=int(72 * CS), pady=int(28 * CS))
-
-    host._about_icon = ImageTk.PhotoImage(make_app_icon(max(48, int(52 * CS))))
-    tk.Label(box, image=host._about_icon, bg=pal.win_bg).pack(
-        anchor="w", pady=(0, int(14 * CS)))
-    title_lbl = tk.Label(box, text=APP_DISPLAY, bg=pal.win_bg, fg=pal.ink,
-                         font=dyn_font(26))
-    title_lbl.pack(anchor="w")
-    tk.Label(box, text=f"v{APP_VERSION}　·　作者：{APP_AUTHOR}",
-             bg=pal.win_bg, fg=pal.muted, font=dyn_font(14)).pack(
-        anchor="w", pady=(int(4 * CS), int(16 * CS)))
-
-    tk.Frame(box, bg=pal.hairline, height=1).pack(fill="x", pady=(0, int(16 * CS)))
-
-    _src_list = " · ".join(s["name"] for s in _wp_sources.SOURCES.values())
-    desc_lbl = tk.Label(
-        box,
-        text=(f"多源融合（{_src_list}）｜ 全库搜索 ｜ 定时自动换壁纸\n"
-              "自动适配屏幕分辨率（多屏各出各图）｜ 全部缩略图本地缓存"),
-        bg=pal.win_bg, fg=pal.muted, font=dyn_font(14), justify="left",
-        wraplength=int(720 * CS),
-    )
-    desc_lbl.pack(anchor="w", pady=(0, int(20 * CS)))
-
-    tk.Frame(box, bg=pal.hairline, height=1).pack(fill="x", pady=(0, int(16 * CS)))
-    tk.Label(box, text="键盘快捷键", bg=pal.win_bg, fg=pal.ink,
-             font=dyn_font(16)).pack(anchor="w", pady=(0, int(10 * CS)))
-
-    def _kb_caps(p, keys):
-        f = tk.Frame(p, bg=pal.win_bg)
-        for k in keys:
-            tk.Label(
-                f, text=k, bg=pal.card_bg, fg=pal.ink, font=dyn_font(13),
-                padx=int(9 * CS), pady=int(3 * CS),
-                highlightbackground=pal.hairline, highlightcolor=pal.hairline,
-                highlightthickness=1,
-            ).pack(side="left", padx=(0, int(4 * CS)))
-        return f
-
-    kb_items = [
-        (("/", "Ctrl K"), "聚焦搜索框"),
-        (("G",), "前往私藏图库"),
-        (("R",), "换一批壁纸"),
-        (("Ctrl", "←/→"), "切换主导航页"),
-        (("←", "→"), "黑胶展厅 / 灯箱内翻片"),
-        (("Esc",), "关下拉 · 退出搜索 · 关灯箱"),
-    ]
-    kb_grid = tk.Frame(box, bg=pal.win_bg)
-    kb_grid.pack(anchor="w")
-    for i, (caps, desc) in enumerate(kb_items):
-        cell = tk.Frame(kb_grid, bg=pal.win_bg)
-        cell.grid(row=i // 2, column=i % 2, sticky="w",
-                  padx=(0, int(28 * CS)), pady=int(4 * CS))
-        _kb_caps(cell, caps).pack(side="left")
-        tk.Label(cell, text=desc, bg=pal.win_bg, fg=pal.muted,
-                 font=dyn_font(13)).pack(side="left", padx=(int(6 * CS), 0))
-
-    _last_w = [0]
-
-    def _on_resize(e=None):
-        avail_w = int(getattr(e, "width", 0) or page.winfo_width() or 0)
-        if avail_w < 100 or abs(avail_w - _last_w[0]) < 24:
-            return
-        _last_w[0] = avail_w
-        target_w = min(int(1420 * CS), max(int(580 * CS), int(avail_w * 0.76)))
-        pad_x = max(int(36 * CS), (avail_w - target_w) // 2)
-        try:
-            box.pack_configure(padx=pad_x)
-            desc_lbl.configure(wraplength=max(int(480 * CS), target_w - int(40 * CS)))
-        except tk.TclError:
-            pass
-
-    page.bind("<Configure>", _on_resize)
-    return page
 
 
 def build_functional_pages(host, main):

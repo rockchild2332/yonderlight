@@ -152,9 +152,11 @@ def _us_to_item(p):
     user = p.get("user") if isinstance(p.get("user"), dict) else {}
     raw_desc = str(p.get("description") or p.get("alt_description") or "")
     desc = " ".join(raw_desc.split())[:180]
+    from wp_caption_source import public_page
     return {
         "sid": sid,
         "author": str(user.get("name") or "Unsplash"),
+        "source_page": public_page({"sid": sid}),
         "thumb": base + sep + "w=640&fm=jpg&fit=max",
         "full": base + sep + "w={w}&h={h}&q=82&fm=jpg&fit=crop",
         "label": str(p.get("alt_description") or p.get("description") or "Unsplash")[:28],

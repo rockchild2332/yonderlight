@@ -10,7 +10,6 @@ import time
 
 from wp_const import atomic_write
 from wp_net import log
-import wp_sources as _S
 
 _BING_UHD = {"w": 3840, "h": 2160}
 
@@ -139,6 +138,7 @@ def bing_entry_to_item(e):
 
 def bing_fetch(idx=0, n=15):
     """抓取 Bing 官方存档单页（服务端上限 8 张）。"""
+    import wp_sources as _S  # resolved lazily to keep provider imports independent
     url = f"https://www.bing.com/HPImageArchive.aspx?format=js&idx={idx}&n={min(n, 8)}&mkt=zh-CN"
     raw = _S.http_get(url, timeout=25)
     data = json.loads(raw.decode("utf-8", "replace"))
@@ -184,6 +184,7 @@ def bing_batch(base_idx=0, pages=5, per_page=8):
 
 def bing_api_window(n=8):
     """拉取官方近窗口原始 JSON 条目（约 15 天，供归档层合并）。"""
+    import wp_sources as _S  # resolved lazily to keep provider imports independent
     out = []
     for idx in (0, 8):
         url = f"https://www.bing.com/HPImageArchive.aspx?format=js&idx={idx}&n={min(n, 8)}&mkt=zh-CN"
@@ -221,6 +222,7 @@ def _filter_bing_catalog(cat):
 
 def bing_load_catalog():
     """加载本地 Bing 归档（优先命中内存缓存，主档缺失或损坏时回读 .bak）。"""
+    import wp_sources as _S  # resolved lazily to keep provider imports independent
     path = _S.BING_CATALOG_FILE
     bak_path = path + ".bak"
     main_exists = os.path.exists(path)
@@ -267,6 +269,7 @@ def bing_load_catalog():
 
 def bing_save_catalog(cat):
     """原子落盘 Bing 归档与 .bak 备份，成功后同步刷新内存缓存。"""
+    import wp_sources as _S  # resolved lazily to keep provider imports independent
     _KEEP = ("sid", "date", "id", "author", "label", "cr", "desc",
              "thumb", "wall", "full", "w", "h")
     with _S.BING_CAT_LOCK:
@@ -302,6 +305,7 @@ def bing_save_catalog(cat):
 
 def bing_archive_update(recent):
     """增量更新 Bing 归档，库存不足或过旧时后台单飞回填历史。"""
+    import wp_sources as _S  # resolved lazily to keep provider imports independent
     cat = bing_load_catalog()
     added = bing_merge_api_items(cat, recent)
     try:
@@ -402,6 +406,7 @@ def bing_archive_update(recent):
 
 def bing_random_items(n=14, exclude=None):
     """从本地归档随机抽 n 张（优先未看池再用已看池补齐；空档时回退实时抓取）。"""
+    import wp_sources as _S  # resolved lazily to keep provider imports independent
     exclude = set(exclude or [])
     n = max(0, int(n or 0))
     if n <= 0:
@@ -429,6 +434,7 @@ def bing_random_items(n=14, exclude=None):
 
 def bing_search_items(query):
     """在本地 Bing 归档中检索：中文原文子串优先，英文与主题词走词边界匹配。"""
+    import wp_sources as _S  # resolved lazily to keep provider imports independent
     cat = bing_load_catalog()
     q = (query or "").strip()
     if not q or not cat:

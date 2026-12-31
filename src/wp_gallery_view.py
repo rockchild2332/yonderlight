@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """图库页工具条与图库业务控制器（弹窗已统一迁入 wp_dialogs）。"""
+from wp_i18n import t as _trui
 import copy
 import os
 import threading
@@ -31,12 +32,12 @@ class GalleryToolbar:
             self._right, text="", bg=pal.win_bg, fg=pal.muted, font=_df(13))
         self._offline_lbl.pack(side="left", padx=(0, int(8 * CS)))
         self.retry_btn = FlatButton(
-            self._right, text="重试离线保存", command=self._on_retry,
+            self._right, text=_trui("重试离线保存", 'Retry offline save'), command=self._on_retry,
             bg=pal.win_bg, fg=pal.muted, hover_bg=pal.elevated, hover_fg=pal.ink,
             font=_df(13), padx=10, pady=4)
         self.retry_btn.configure(highlightthickness=1, highlightbackground=pal.hairline, bd=0)
         self.hidden_btn = FlatButton(
-            self._right, text="隐藏列表", command=self._on_hidden,
+            self._right, text=_trui("隐藏列表", 'Hidden items'), command=self._on_hidden,
             bg=pal.win_bg, fg=pal.muted, hover_bg=pal.elevated, hover_fg=pal.ink,
             font=_df(13), padx=10, pady=4)
         self.hidden_btn.configure(highlightthickness=1, highlightbackground=pal.hairline, bd=0)
@@ -123,6 +124,7 @@ class GalleryToolbar:
                 w.configure(bg=pal.win_bg)
             self._offline_lbl.configure(bg=pal.win_bg, fg=pal.muted)
             for btn in (self.retry_btn, self.hidden_btn):
+                btn.set_host_bg(pal.win_bg)
                 btn.set_state(bg=pal.win_bg, fg=pal.muted,
                               hover_bg=pal.elevated, hover_fg=pal.ink)
                 btn.configure(highlightbackground=pal.hairline)
@@ -132,7 +134,7 @@ class GalleryToolbar:
         for w in self._chip_row.winfo_children():
             w.destroy()
         self._chips = {}
-        all_chip = self._make_tag_item("全部", lambda: self._on_tag(""), active=(not self._tag))
+        all_chip = self._make_tag_item(_trui("全部", 'All'), lambda: self._on_tag(""), active=(not self._tag))
         all_chip.pack(side="left", padx=(0, int(12 * CS)))
         self._chips[""] = all_chip
         active_chip = all_chip if not self._tag else None
@@ -145,10 +147,10 @@ class GalleryToolbar:
                 active_chip = chip
         self._active_chip = active_chip
         n_hid = int(hidden_n or 0)
-        self.hidden_btn.configure(text=("隐藏列表" if n_hid <= 0 else f"隐藏列表 {n_hid}"))
+        self.hidden_btn.configure(text=(_trui("隐藏列表", 'Hidden items') if n_hid <= 0 else _trui(f"隐藏列表 {n_hid}", f'Hidden items {n_hid}')))
         n_off = int(offline_n or 0)
         if n_off > 0:
-            self._offline_lbl.configure(text=f"{n_off} 张未离线保存")
+            self._offline_lbl.configure(text=_trui(f"{n_off} 张未离线保存", f'{n_off} not saved offline'))
             if self.retry_btn.winfo_manager() != "pack":
                 self.retry_btn.pack(side="left", padx=(0, int(8 * CS)), before=self.hidden_btn)
         else:
@@ -329,7 +331,7 @@ class GalleryController:
         if app._tab != "gallery":
             return
         if err is not None:
-            app.status_var.set(f"图库索引失败：{str(err)[:80]}")
+            app.status_var.set(_trui(f"图库索引失败：{str(err)[:80]}", f'Archive index failed: {str(err)[:80]}'))
         app._refresh_gallery_toolbar()
         app._render_grid(app._gallery_display_items())
 
@@ -355,9 +357,9 @@ class GalleryController:
                 app.st.pop("hidden_sids", None)
             else:
                 app.st["hidden_sids"] = prev_hidden
-            app.status_var.set(app._settings_block_text("⚠ 恢复隐藏失败，设置未能保存"))
+            app.status_var.set(app._settings_block_text(_trui("⚠ 恢复隐藏失败，设置未能保存", '⚠ Restore failed; settings were not saved')))
             return False
-        app.status_var.set("已恢复隐藏的壁纸")
+        app.status_var.set(_trui("已恢复隐藏的壁纸", 'Hidden wallpaper restored'))
         app._refresh_after_gallery_edit()
         return True
 
@@ -382,14 +384,14 @@ class GalleryController:
         app = self.app
         needed = _wp_gallery.offline_needed(app.st)
         if not needed:
-            app.status_var.set("收藏都已离线保存")
+            app.status_var.set(_trui("收藏都已离线保存", 'All favorites saved offline'))
             return
         stats = app._queue_pin_items(needed)
         note = _wp_gallery.pin_batch_note(stats)
         if stats["deferred"] or stats["rejected"]:
             app.status_var.set(note)
             return
-        app.status_var.set(note or f"正在重试离线保存 {stats['queued']} 张…")
+        app.status_var.set(note or _trui(f"正在重试离线保存 {stats['queued']} 张…", f"Retrying offline save for {stats['queued']} images…"))
 
     def enqueue_pin(self, item, quiet=False):
         app = self.app
@@ -408,7 +410,7 @@ class GalleryController:
                 "deferred": 1 if reject == "deferred" else 0,
                 "rejected": 1 if reject == "full" else 0,
             })
-            app._set_status(note or "离线保存队列已满，可稍后点「重试离线保存」")
+            app._set_status(note or _trui("离线保存队列已满，可稍后点「重试离线保存」", 'Offline queue full. Retry later.'))
         return ok
 
     def on_pin_done(self, sid, name, err, cancelled, gen=None):
@@ -416,14 +418,14 @@ class GalleryController:
         q = app._pin_queue
         if gen is not None and q is not None and int(gen) != int(q.current_gen(sid)):
             return
-        note = f"等补位 {q.deferred_count()} 张" if (
+        note = _trui(f"等补位 {q.deferred_count()} 张", f'Waiting for {q.deferred_count()} images') if (
             q is not None and hasattr(q, "deferred_count") and q.deferred_count()) else ""
         if cancelled or sid not in (app.st.get("favorites") or []):
             if note:
                 app.status_var.set(note)
             return
         if err or not name:
-            msg = f"未离线保存，可重试：{sid}"
+            msg = _trui(f"未离线保存，可重试：{sid}", f'Not saved offline. Retry: {sid}')
             app.status_var.set(f"{msg}；{note}" if note else msg)
             app._refresh_gallery_toolbar()
             return
@@ -436,9 +438,9 @@ class GalleryController:
                     app.st.pop("fav_meta", None)
                 else:
                     app.st["fav_meta"] = prev_meta
-                app.status_var.set(app._settings_block_text("⚠ 离线副本已写入，但设置保存失败"))
+                app.status_var.set(app._settings_block_text(_trui("⚠ 离线副本已写入，但设置保存失败", '⚠ Offline copy saved, but settings save failed')))
             else:
-                app.status_var.set(f"收藏已离线保存；{note}" if note else "收藏已离线保存")
+                app.status_var.set(_trui(f"收藏已离线保存；{note}", f'Favorite saved offline; {note}') if note else _trui("收藏已离线保存", 'Favorite saved offline'))
         app._refresh_gallery_toolbar()
         if saved_ok and app._tab == "gallery":
             app._render_grid(app._gallery_display_items())
@@ -456,7 +458,7 @@ class GalleryController:
         app = self.app
         prev = copy.deepcopy(app.st.get("item_tags"))
         if not _wp_gallery.set_item_tags(app.st, sid, tags):
-            app.status_var.set("标签保存失败：条目无效")
+            app.status_var.set(_trui("标签保存失败：条目无效", 'Tag save failed: invalid item'))
             return False
         if isinstance(item, dict):
             cur = app.st.get("item_tags")
@@ -469,9 +471,9 @@ class GalleryController:
                 app.st.pop("item_tags", None)
             else:
                 app.st["item_tags"] = prev
-            app.status_var.set(app._settings_block_text("⚠ 标签未能保存"))
+            app.status_var.set(app._settings_block_text(_trui("⚠ 标签未能保存", '⚠ Tags not saved')))
             return False
-        app.status_var.set("已更新标签")
+        app.status_var.set(_trui("已更新标签", 'Tags updated'))
         app._refresh_after_gallery_edit()
         return True
 
@@ -486,9 +488,9 @@ class GalleryController:
                 app.st.pop("hidden_sids", None)
             else:
                 app.st["hidden_sids"] = prev_hidden
-            app.status_var.set(app._settings_block_text("⚠ 隐藏失败，设置未能保存"))
+            app.status_var.set(app._settings_block_text(_trui("⚠ 隐藏失败，设置未能保存", '⚠ Hide failed; settings not saved')))
             return
-        app.status_var.set("已隐藏，可在图库「隐藏列表」恢复")
+        app.status_var.set(_trui("已隐藏，可在图库「隐藏列表」恢复", 'Hidden. Restore from Hidden items.'))
         app._drop_item_from_current_view(sid)
 
     def drop_item_from_current_view(self, sid):
@@ -558,7 +560,7 @@ class GalleryController:
                 except Exception:
                     pass
             app._set_status(app._settings_block_text(
-                "⚠ 收藏未能保存，未开始离线备份" if added else "⚠ 取消收藏未能保存"))
+                _trui("⚠ 收藏未能保存，未开始离线备份", '⚠ Favorite not saved; offline backup not started') if added else _trui("⚠ 取消收藏未能保存", '⚠ Could not remove favorite')))
             return
         if added:
             app._enqueue_pin(item)

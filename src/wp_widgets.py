@@ -9,6 +9,7 @@ import tkinter.font as tkfont
 from PIL import Image, ImageDraw, ImageFilter, ImageTk
 
 from wp_const import CS
+from wp_controls_buttons import RoundedButton
 from wp_render import draw_minimal_icon
 import wp_theme as _wp_theme
 from wp_theme import _hex2rgb, _lerp, color_ramp, lerp_color
@@ -456,99 +457,24 @@ def _canvas_round_rect(cv, x0, y0, x1, y1, r, fill, tags=()):
     ]
 
 
-class DotChoice(tk.Frame):
-    """通用无框微点选项控件：激活态主墨色文字 + 底部 3px 黄铜微圆点。"""
-
-    def __init__(self, master, text, command, active=False, bg=None):
-        pal = _pal()
-        self._bg = pal.win_bg if bg is None else bg
-        super().__init__(master, bg=self._bg, cursor="hand2")
-        self._command, self._active, self._hover = command, bool(active), False
-        self._lbl = tk.Label(self, text=text, bg=self._bg, fg=(pal.ink if self._active else pal.muted),
-                             font=dyn_font(13), cursor="hand2", padx=int(4 * CS), pady=int(2 * CS))
-        self._lbl.pack(anchor="center")
-        self._dot = tk.Canvas(self, width=int(12 * CS), height=max(4, int(5 * CS)),
-                              bg=self._bg, highlightthickness=0, bd=0, cursor="hand2")
-        self._dot.pack(anchor="center")
-        self._redraw_dot()
-        for w in (self, self._lbl, self._dot):
-            w.bind("<Button-1>", lambda _e: self._command() if callable(self._command) else None)
-            w.bind("<Enter>", lambda _e: self._on_hover(True))
-            w.bind("<Leave>", lambda _e: self._on_hover(False))
-
-    def _on_hover(self, on):
-        self._hover = bool(on)
-        if not self._active:
-            _quiet(self._lbl.configure, fg=(_pal().ink if self._hover else _pal().muted))
-
-    def _redraw_dot(self):
-        _quiet(self._dot.delete, "all")
-        if self._active:
-            r, cx, cy = max(1.5, 1.8 * CS), int(6 * CS), max(2, int(2.5 * CS))
-            _quiet(self._dot.create_oval, cx - r, cy - r, cx + r, cy + r, fill=_pal().brass, outline="")
-
-    def set_active(self, active):
-        pal = _pal()
-        self._active = bool(active)
-        _quiet(self._lbl.configure, fg=(pal.ink if (self._active or self._hover) else pal.muted))
-        self._redraw_dot()
-
-    def set_bg(self, bg_hex):
-        if bg_hex and bg_hex != self._bg:
-            self._bg = bg_hex
-            for w in (self, self._lbl, self._dot):
-                _quiet(w.configure, bg=bg_hex)
-
-
-class FlatButton(tk.Label):
-    """扁平按钮，支持悬停补间与禁用态拦截。"""
-
-    DUR = 0.14
+class FlatButton(RoundedButton):
+    """旧调用签名适配层；实际绘制、键盘、状态和按键语义由 RoundedButton 统一处理。"""
 
     def __init__(self, master, text, command, bg=None, fg=None,
                  hover_bg=None, hover_fg=None, font=None, padx=10, pady=4, accent=False):
         pal = _pal()
-        self._bg = pal.accent if accent else (pal.elevated if bg is None else bg)
-        self._fg = pal.accent_text if accent else (pal.ink if fg is None else fg)
-        self._hover_bg = pal.accent_hl if accent else (pal.hairline if hover_bg is None else hover_bg)
-        self._hover_fg = hover_fg or self._fg
-        self._command, self._cur_bg, self._cur_fg = command, self._bg, self._fg
-        self._key = ("btn", id(self))
-        super().__init__(master, text=text, bg=self._bg, fg=self._fg,
-                         font=(dyn_font(13) if font is None else font), padx=padx, pady=pady, cursor="hand2")
-        self.bind("<Enter>", lambda _e: self._tint(True))
-        self.bind("<Leave>", lambda _e: self._tint(False))
-        self.bind("<Button-1>", lambda _e: None if str(self["state"]) == "disabled" else self._command())
-
-    def _tint(self, on):
-        if str(self["state"]) == "disabled":
-            return
-        b1, f1 = (self._hover_bg, self._hover_fg) if on else (self._bg, self._fg)
-        b0, f0 = self._cur_bg, self._cur_fg
-        if b0 == b1 and f0 == f1:
-            return
-        if _wp_util.ANIM is None:
-            self._set(b1, f1)
+        if accent:
+            super().__init__(master, text=text, command=command, variant="primary",
+                             font=font, padx=padx, pady=pady)
         else:
-            _wp_util.ANIM.to(self._key, self.DUR, lambda e: self._set(lerp_color(b0, b1, e), lerp_color(f0, f1, e)))
-
-    def _set(self, bg, fg):
-        self._cur_bg, self._cur_fg = bg, fg
-        _quiet(self.configure, bg=bg, fg=fg)
-
-    def set_state(self, bg=None, fg=None, hover_bg=None, hover_fg=None):
-        if _wp_util.ANIM is not None:
-            _wp_util.ANIM.cancel(self._key)
-        if bg: self._bg = bg
-        if fg: self._fg = fg
-        if hover_bg: self._hover_bg = hover_bg
-        if hover_fg: self._hover_fg = hover_fg
-        self._set(self._bg, self._fg)
-
-    def destroy(self):
-        if _wp_util.ANIM is not None:
-            _wp_util.ANIM.cancel(self._key)
-        super().destroy()
+            # Preserve explicit legacy tones (including the lightbox's contrasting
+            # actions) while adding the same rounded outline and interaction.
+            bg = pal.elevated if bg is None else bg
+            fg = pal.ink if fg is None else fg
+            super().__init__(master, text=text, command=command,
+                             bg=bg, fg=fg, hover_bg=pal.hairline if hover_bg is None else hover_bg,
+                             hover_fg=hover_fg or fg, border=pal.border_hl, hover_border=pal.brass,
+                             font=font, padx=padx, pady=pady)
 
 
 class StatusDot(tk.Canvas):
@@ -630,9 +556,9 @@ def _ensure_root_toast_hooks(root):
 class FloatingToast(tk.Frame):
     """独立无框真透明浮现式胶囊提示管理器：按需懒建/销毁 Toplevel、顶栏下居中、告警不丢。"""
 
-    _WARN_KEYS = ("⚠", "失败", "错误", "损坏", "不可用", "拒绝")
-    _STARTUP_WARN_KEYS = _WARN_KEYS + ("坏档", "已恢复", "备份")
-    _OK_KEYS = ("已设", "✓", "已珍藏", "已收藏", "已开启", "已保存", "已导出", "已导入", "已切")
+    _WARN_KEYS = ("⚠", "失败", "错误", "损坏", "不可用", "拒绝", "failed", "error", "corrupt", "unavailable", "denied")
+    _STARTUP_WARN_KEYS = _WARN_KEYS + ("坏档", "已恢复", "备份", "restored", "backup")
+    _OK_KEYS = ("已设", "✓", "已珍藏", "已收藏", "已开启", "已保存", "已导出", "已导入", "已切", "saved", "enabled", "applied", "exported", "imported", "switched")
     _TRANSPARENT_KEY = "#010101"
 
     def __init__(self, master):
@@ -653,15 +579,15 @@ class FloatingToast(tk.Frame):
     @classmethod
     def _classify(cls, text, pal):
         """按语义关键字返回左侧微圆点色值与默认停留毫秒数。"""
-        if any(k in text for k in cls._WARN_KEYS):
+        if any(k in text.casefold() for k in cls._WARN_KEYS):
             return pal.warn, 3600
-        if any(k in text for k in cls._OK_KEYS):
+        if any(k in text.casefold() for k in cls._OK_KEYS):
             return pal.ok, 2300
         return pal.brass, 2600
 
     @classmethod
     def _is_startup_warning(cls, text):
-        return any(k in text for k in cls._STARTUP_WARN_KEYS)
+        return any(k in text.casefold() for k in cls._STARTUP_WARN_KEYS)
 
     @staticmethod
     def _normalize_text(text):
@@ -899,7 +825,7 @@ class FloatingToast(tk.Frame):
     def show(self, text, duration_ms=None, force=False):
         """浮现轻声提示胶囊；过滤空文本/就绪，窗口未映射时暂存重要告警待首次 Map 补弹。"""
         msg = self._normalize_text(text)
-        if not msg or msg == "就绪" or not _quiet(self.winfo_exists):
+        if not msg or msg in ("就绪", "Ready") or not _quiet(self.winfo_exists):
             return False
         if not force and not _quiet(self._host_root.winfo_viewable):
             if self._is_startup_warning(msg):

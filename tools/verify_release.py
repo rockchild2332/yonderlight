@@ -104,28 +104,31 @@ def discover_tests(tests_dir=_TESTS):
     return names
 
 
-def _isolated_env(appdata, data_dir):
+def _isolated_env(appdata, data_dir, language="zh"):
     env = os.environ.copy()
     env["APPDATA"] = appdata
     env["WP_DATA_DIR"] = data_dir
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
+    env["WP_UI_LANG"] = language
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
     return env
 
 
-def run_one_test(script, python=None):
+def run_one_test(script, python=None, *, language="zh", args=()):
     """用当前解释器在独立进程、独立临时目录中跑一个测试脚本。"""
     python = python or sys.executable
     appdata = tempfile.mkdtemp(prefix="wp_verify_appdata_")
     data_dir = tempfile.mkdtemp(prefix="wp_verify_data_")
-    env = _isolated_env(appdata, data_dir)
-    print(f"\n===== {os.path.relpath(script, _ROOT)} =====")
+    env = _isolated_env(appdata, data_dir, language)
+    suffix = " [en]" if language == "en" else ""
+    print(f"\n===== {os.path.relpath(script, _ROOT)}{suffix} =====")
     print(f"python={python}")
     print(f"APPDATA={appdata}")
     print(f"WP_DATA_DIR={data_dir}")
     try:
         proc = subprocess.run(
-            [python, script],
+            [python, script, *args],
             cwd=_ROOT,
             env=env,
         )
@@ -147,6 +150,11 @@ def run_all_tests(python=None):
         rc = run_one_test(script, python=python)
         if rc != 0:
             failed.append((script, rc))
+    # Separate cold-start English GUI gate; legacy unit assertions are Chinese.
+    smoke = os.path.join(_TESTS, "test_smoke.py")
+    rc = run_one_test(smoke, python=python, language="en", args=("--english-smoke",))
+    if rc != 0:
+        failed.append((smoke + " [en]", rc))
     if failed:
         print("\n[FAIL] 测试未通过，停止构建：")
         for script, rc in failed:
@@ -258,7 +266,7 @@ def verify_candidate_version(candidate_dir):
     return src_ver
 
 
-def smoke_candidate(candidate_dir, timeout=25):
+def smoke_candidate(candidate_dir, timeout=25, *, language="zh"):
     """隔离启动刚产出的候选 EXE --smoke-test，检查退出码与超时。不碰根目录程序。"""
     exe = os.path.join(candidate_dir, _EXE_NAME)
     if not os.path.isfile(exe):
@@ -267,8 +275,8 @@ def smoke_candidate(candidate_dir, timeout=25):
         raise RuntimeError("拒绝启动根目录正在使用的程序")
     appdata = tempfile.mkdtemp(prefix="wp_cand_appdata_")
     data_dir = tempfile.mkdtemp(prefix="wp_cand_data_")
-    env = _isolated_env(appdata, data_dir)
-    print("\n===== candidate --smoke-test =====")
+    env = _isolated_env(appdata, data_dir, language)
+    print(f"\n===== candidate --smoke-test [{language}] =====")
     print("exe=", exe)
     try:
         proc = subprocess.run(
@@ -317,7 +325,8 @@ def main(argv=None):
     try:
         candidate = build_candidate(python=python)
         verify_candidate_version(candidate)
-        smoke_candidate(candidate)
+        smoke_candidate(candidate, language="zh")
+        smoke_candidate(candidate, language="en")
         _assert_root_untouched(root_before)
     except Exception as e:
         print(f"[FAIL] {e}")

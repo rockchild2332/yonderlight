@@ -65,7 +65,7 @@ def _tcp_alive(srv):
         return False
 
 
-def _detect_proxy():
+def _detect_proxy(*, cancel_event=None):
     """探测环境变量与 Windows 系统代理并验活，返回代理字典或 None。"""
     def _as_tunnel(p):
         host, port = _parse_proxy_addr(p)
@@ -74,9 +74,16 @@ def _detect_proxy():
         _h = f"[{host}]" if ":" in host else host
         return f"http://{_h}:{port}"
 
+    def _probe(addr):
+        _check_cancelled(cancel_event)
+        alive = _tcp_alive(addr)
+        _check_cancelled(cancel_event)
+        return alive
+
     for v in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"):
+        _check_cancelled(cancel_event)
         p = os.environ.get(v, "").strip()
-        if not p or not _tcp_alive(p):
+        if not p or not _probe(p):
             continue
         t = _as_tunnel(p)
         if t:
@@ -97,14 +104,16 @@ def _detect_proxy():
                         proto, _, addr = seg.partition("=")
                         proto = proto.strip().lower()
                         addr = addr.strip().replace("http://", "")
-                        if proto in ("http", "https") and addr and _tcp_alive(addr):
+                        if proto in ("http", "https") and addr and _probe(addr):
                             got[proto] = _as_tunnel(addr)
                     if got:
                         return got
-                elif srv and _tcp_alive(srv):
+                elif srv and _probe(srv):
                     t = _as_tunnel(srv)
                     if t:
                         return {"http": t, "https": t}
+    except RequestCancelled:
+        raise
     except Exception:
         pass
     return None
@@ -126,6 +135,44 @@ _RATE_SINK = threading.local()
 
 _MAX_HTTP_BYTES = 50 * 1024 * 1024
 _READ_CHUNK = 65536
+
+
+class RequestCancelled(Exception):
+    """Cooperative request cancellation; not a transport or HTTP failure."""
+
+
+def _check_cancelled(event):
+    if event is not None and event.is_set():
+        raise RequestCancelled("request cancelled")
+
+
+def _cancel_call(fn, *args, cancel_event=None, **kwargs):
+    # Preserve the historical signatures of default-path mocks and callers.
+    _check_cancelled(cancel_event)
+    if cancel_event is not None:
+        kwargs["cancel_event"] = cancel_event
+    return fn(*args, **kwargs)
+
+
+def _cancel_sleep(delay, event):
+    if event is None:
+        time.sleep(delay)
+    elif event.wait(delay):
+        raise RequestCancelled("request cancelled")
+
+
+def _cancel_wait(waiter, timeout, event):
+    if event is None:
+        waiter.wait(timeout)
+        return
+    deadline = time.monotonic() + timeout
+    while not waiter.is_set():
+        _check_cancelled(event)
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            break
+        waiter.wait(min(0.05, rem))
+    _check_cancelled(event)
 
 
 class _ResponseLimitError(urllib.error.URLError):
@@ -158,8 +205,9 @@ def _set_resp_timeout(resp, rem):
     return False
 
 
-def _read_bounded(resp, deadline, max_bytes=None):
+def _read_bounded(resp, deadline, max_bytes=None, *, cancel_event=None):
     """分块限幅读取远程 HTTP 响应体，超字节上限或总超时预算抛 URLError。"""
+    _check_cancelled(cancel_event)
     if max_bytes is None:
         max_bytes = _MAX_HTTP_BYTES
     hdrs = getattr(resp, "headers", None)
@@ -177,6 +225,7 @@ def _read_bounded(resp, deadline, max_bytes=None):
     total = 0
     read_fn = getattr(resp, "read1", None) or resp.read
     while True:
+        _check_cancelled(cancel_event)
         rem = deadline - time.monotonic()
         if rem <= 0:
             raise urllib.error.URLError("响应读取超过总超时预算")
@@ -185,12 +234,15 @@ def _read_bounded(resp, deadline, max_bytes=None):
         try:
             chunk = read_fn(_READ_CHUNK)
         except TypeError:
+            _check_cancelled(cancel_event)
             chunk = resp.read()
             single_shot = True
         except TimeoutError as e:
+            _check_cancelled(cancel_event)
             if time.monotonic() + 0.05 >= deadline:
                 raise urllib.error.URLError("响应读取超过总超时预算") from e
             raise
+        _check_cancelled(cancel_event)
         if not chunk:
             break
         total += len(chunk)
@@ -200,6 +252,7 @@ def _read_bounded(resp, deadline, max_bytes=None):
         chunks.append(chunk)
         if single_shot:
             break
+    _check_cancelled(cancel_event)
     return b"".join(chunks)
 
 _SSL_CTX = None
@@ -420,7 +473,7 @@ _DEFAULT_OPENER_FOR = _opener_for
 _ORIG_BUILD_OPENER = urllib.request.build_opener
 
 
-def _pool_get(url, req_headers, chan, timeout):
+def _pool_get(url, req_headers, chan, timeout, *, cancel_event=None):
     """使用 HTTP/1.1 Keep-Alive 连接池执行 GET，支持重试陈旧连接、安全重定向与限幅读。"""
     hdrs = dict(req_headers)
     if not any(k.lower() == "connection" for k in hdrs):
@@ -428,6 +481,7 @@ def _pool_get(url, req_headers, chan, timeout):
     cur_url = url
     deadline = time.monotonic() + max(float(timeout) * 2.0, 0.2)
     for hop in range(_MAX_REDIRECTS + 1):
+        _check_cancelled(cancel_event)
         parts = urllib.parse.urlsplit(cur_url)
         scheme = (parts.scheme or "").lower()
         host = parts.hostname
@@ -446,24 +500,42 @@ def _pool_get(url, req_headers, chan, timeout):
         key = (proxy_url, scheme, host, port)
 
         conn, reused = _pool_acquire(key, timeout)
+        resp = None
         try:
+            _check_cancelled(cancel_event)
             conn.request("GET", target, headers=hdrs)
+            _check_cancelled(cancel_event)
             resp = conn.getresponse()
-            body = _read_bounded(resp, deadline)
+            body = _cancel_call(_read_bounded, resp, deadline, cancel_event=cancel_event)
+            _check_cancelled(cancel_event)
         except _STALE_CONN_ERRORS:
             _close_quiet(conn)
+            if cancel_event is not None:
+                _close_quiet(resp)
+                _check_cancelled(cancel_event)
             if not reused:
                 raise
+            _check_cancelled(cancel_event)
             conn = _new_conn(key, timeout)
+            resp = None
             try:
+                _check_cancelled(cancel_event)
                 conn.request("GET", target, headers=hdrs)
+                _check_cancelled(cancel_event)
                 resp = conn.getresponse()
-                body = _read_bounded(resp, deadline)
+                body = _cancel_call(_read_bounded, resp, deadline, cancel_event=cancel_event)
+                _check_cancelled(cancel_event)
             except Exception:
                 _close_quiet(conn)
+                if cancel_event is not None:
+                    _close_quiet(resp)
+                    _check_cancelled(cancel_event)
                 raise
         except Exception:
             _close_quiet(conn)
+            if cancel_event is not None:
+                _close_quiet(resp)
+                _check_cancelled(cancel_event)
             raise
 
         if not resp.will_close:
@@ -471,6 +543,7 @@ def _pool_get(url, req_headers, chan, timeout):
         else:
             _close_quiet(conn)
 
+        _check_cancelled(cancel_event)
         if resp.status in (301, 302, 303, 307, 308):
             loc = resp.getheader("Location")
             if loc:
@@ -502,6 +575,7 @@ def _pool_get(url, req_headers, chan, timeout):
             raise urllib.error.HTTPError(
                 cur_url, resp.status, resp.reason, resp.headers, io.BytesIO(body))
 
+        _check_cancelled(cancel_event)
         _capture_rate(SimpleNamespace(url=cur_url, headers=resp.headers))
         return body
 
@@ -548,9 +622,10 @@ def reset_net_state():
     _pool_clear()
 
 
-def refresh_proxy(*, force=False, on_error=False):
+def refresh_proxy(*, force=False, on_error=False, cancel_event=None):
     """按需重读系统代理配置，并发调用合并为一次探测。"""
     global _PROXY, _PROXY_AT, _PROXY_ERR_AT, _PROXY_EVENT
+    _check_cancelled(cancel_event)
     _sync_override_pool()
     if _PROXY_OVERRIDE == "DIRECT":
         return None
@@ -571,12 +646,14 @@ def refresh_proxy(*, force=False, on_error=False):
             my_ev = threading.Event()
             _PROXY_EVENT = my_ev
     if waiter is not None:
-        waiter.wait(8.0)
+        _cancel_wait(waiter, 8.0, cancel_event)
         return _PROXY
     found = None
     try:
-        found = _detect_proxy()
+        found = _cancel_call(_detect_proxy, cancel_event=cancel_event)
+        _check_cancelled(cancel_event)
         with _PROXY_LOCK:
+            _check_cancelled(cancel_event)
             _PROXY = found
             _PROXY_AT = time.time()
             if on_error:
@@ -709,7 +786,7 @@ def _channels_for(url, proxy):
     return [usable if step == "proxy" else None for step in order]
 
 
-def _fetch_channels(url, timeout, retries, headers, channels, host, epoch=None):
+def _fetch_channels(url, timeout, retries, headers, channels, host, epoch=None, *, cancel_event=None):
     """按通道顺序抓取；HTTP 业务错误立即抛出，不换通道绕过。"""
     last = None
     _keep = None
@@ -727,10 +804,12 @@ def _fetch_channels(url, timeout, retries, headers, channels, host, epoch=None):
 
     direct_connect_failed = False
     for ci, chan in enumerate(channels):
+        _check_cancelled(cancel_event)
         last_channel = ci == len(channels) - 1
         to = _channel_timeout(timeout, last_channel)
         atts = max(1, retries) if last_channel else 1
         for i in range(atts):
+            _check_cancelled(cancel_event)
             last_try = last_channel and (i == atts - 1)
             try:
                 req_headers = {"User-Agent": UA}
@@ -738,19 +817,25 @@ def _fetch_channels(url, timeout, retries, headers, channels, host, epoch=None):
                     for k, v in headers.items():
                         req_headers[k] = v
                 if use_pool:
-                    data = _pool_get(url, req_headers, chan, to)
+                    data = _cancel_call(_pool_get, url, req_headers, chan, to, cancel_event=cancel_event)
                 else:
                     req = urllib.request.Request(url, headers=req_headers)
                     deadline = time.monotonic() + max(float(to) * 2.0, 0.2)
+                    _check_cancelled(cancel_event)
                     with _opener_for(chan).open(req, timeout=to) as r:
-                        data = _read_bounded(r, deadline)
+                        data = _cancel_call(_read_bounded, r, deadline, cancel_event=cancel_event)
+                        _check_cancelled(cancel_event)
                         _capture_rate(r)
+                _check_cancelled(cancel_event)
                 if chan and direct_connect_failed:
                     _POLICY.learn_proxy_rescued(host, epoch=epoch)
                 elif not chan:
                     _POLICY.learn_direct_ok(host, epoch=epoch)
                 return data
             except Exception as ex:
+                if cancel_event is not None and cancel_event.is_set() and _is_http_error(ex):
+                    _close_quiet(ex)
+                _check_cancelled(cancel_event)
                 if _is_http_error(ex):
                     _capture_rate(ex)
                     if chan:
@@ -769,27 +854,32 @@ def _fetch_channels(url, timeout, retries, headers, channels, host, epoch=None):
                     _keep = ex
                 last = _keep
                 if not last_try:
-                    time.sleep(0.4 * (i + 1))
+                    _cancel_sleep(0.4 * (i + 1), cancel_event)
+    _check_cancelled(cancel_event)
     if last is None:
         raise RuntimeError("http_get: no attempt")
     raise last
 
 
 def http_get(url, timeout=20, retries=2, headers=None, _dns_retry=3,
-             _proxy_retry=1):
+             _proxy_retry=1, *, cancel_event=None):
     """抓取 URL 或本地文件路径，支持自动直连/代理学习与瞬态重试。"""
+    _check_cancelled(cancel_event)
     if url and not url.startswith(("http://", "https://")):
         if not os.path.isfile(url):
             raise OSError(f"本地文件不存在: {url}")
         _local_size_guard(url)
         with open(url, "rb") as f:
-            return f.read()
+            if cancel_event is None:
+                return f.read()
+            return _read_bounded(f, float("inf"), cancel_event=cancel_event)
 
     _sync_override_pool()
     host = host_of(url)
     dns_left = int(_dns_retry)
     proxy_left = int(_proxy_retry)
     while True:
+        _check_cancelled(cancel_event)
         _sync_override_pool()
         auto = False
         if _PROXY_OVERRIDE == "DIRECT":
@@ -797,7 +887,7 @@ def http_get(url, timeout=20, retries=2, headers=None, _dns_retry=3,
         elif isinstance(_PROXY_OVERRIDE, dict):
             proxy = _PROXY_OVERRIDE
         else:
-            refresh_proxy()
+            _cancel_call(refresh_proxy, cancel_event=cancel_event)
             proxy = current_proxy()
             auto = True
 
@@ -805,22 +895,26 @@ def http_get(url, timeout=20, retries=2, headers=None, _dns_retry=3,
         epoch = _POLICY.epoch()
         leader = False
         learn_ev = None
-        if auto and usable and _POLICY.needs_learn(host, True):
-            leader, learn_ev = _POLICY.begin_learn(host)
-            if not leader and learn_ev is not None:
-                learn_ev.wait(_learn_wait_sec(timeout, retries))
-                proxy = current_proxy()
-                usable = proxy_for_url(url, proxy)
-                epoch = _POLICY.epoch()
-
         try:
+            _check_cancelled(cancel_event)
+            if auto and usable and _POLICY.needs_learn(host, True):
+                leader, learn_ev = _POLICY.begin_learn(host)
+                if not leader and learn_ev is not None:
+                    _cancel_wait(learn_ev, _learn_wait_sec(timeout, retries), cancel_event)
+                    proxy = current_proxy()
+                    usable = proxy_for_url(url, proxy)
+                    epoch = _POLICY.epoch()
+            _check_cancelled(cancel_event)
             channels = _channels_for(url, proxy) if usable else [None]
             if _PROXY_OVERRIDE == "DIRECT":
                 channels = [None]
             try:
-                return _fetch_channels(url, timeout, retries, headers,
-                                       channels, host, epoch=epoch)
+                return _cancel_call(_fetch_channels, url, timeout, retries, headers,
+                                    channels, host, epoch=epoch, cancel_event=cancel_event)
             except Exception as ex:
+                if cancel_event is not None and cancel_event.is_set() and _is_http_error(ex):
+                    _close_quiet(ex)
+                _check_cancelled(cancel_event)
                 if _is_http_error(ex) or isinstance(ex, _ResponseLimitError):
                     raise
                 if not _is_transport_error(ex):
@@ -829,15 +923,17 @@ def http_get(url, timeout=20, retries=2, headers=None, _dns_retry=3,
                 retry = False
                 if auto and proxy_left > 0:
                     before = proxy_fingerprint(proxy)
-                    refresh_proxy(on_error=True)
+                    _cancel_call(refresh_proxy, on_error=True, cancel_event=cancel_event)
+                    _check_cancelled(cancel_event)
                     after_proxy = current_proxy()
                     if proxy_fingerprint(after_proxy) != before:
                         proxy_left -= 1
                         retry = True
+                _check_cancelled(cancel_event)
                 if (not retry) and _is_dns_error(last) and dns_left > 0:
                     _shown = getattr(last, "reason", last)
                     log(f"dns fail ({_shown}), retry in 1s ({dns_left} left)")
-                    time.sleep(1)
+                    _cancel_sleep(1, cancel_event)
                     dns_left -= 1
                     retry = True
                 if retry:

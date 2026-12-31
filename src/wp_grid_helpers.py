@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """网格辅助组件：缩略图线程池、空态视图与文案构建、卡片右键菜单。"""
-import queue
+from collections import deque
 import threading
 import tkinter as tk
 
@@ -16,58 +16,105 @@ import wp_gallery as _wp_gallery
 import wp_library as _wp_library
 
 
+class _ThumbQueue(deque):
+    def qsize(self):
+        return len(self)
+
+
 class ThumbPool:
-    """缩略图固定线程池：有界队列 + 单调键去重 + 拥塞滑窗计数。"""
+    """有界、可取消的缩略图池；首个任务才启动，旧卡片排队请求直接释放。"""
 
     def __init__(self, workers=6):
-        self._q = queue.Queue()
-        self._pending = set()
+        self._q = _ThumbQueue()
+        self._pending, self._active = set(), set()
         self._pending_lock = threading.Lock()
-        self._MAXQ = 512
+        self._cond = threading.Condition(self._pending_lock)
+        self._worker_count, self._threads = max(1, int(workers)), []
+        self._MAXQ = 128
         self.rejected = 0
         self._rejected_cap = self._MAXQ
-        for _ in range(workers):
-            threading.Thread(target=self._loop, daemon=True).start()
 
     def _loop(self):
         while True:
-            fn, args, key = self._q.get()
-            if key is not None:
-                with self._pending_lock:
+            with self._cond:
+                while not self._q:
+                    self._cond.wait()
+                fn, args, key = self._q.popleft()
+                if key is not None:
                     self._pending.discard(key)
+                    self._active.add(key)
             try:
                 fn(*args)
             except Exception as e:
                 log(f"thumb pool fail {e}")
+            finally:
+                if key is not None:
+                    with self._cond:
+                        self._active.discard(key)
+                fn, args, key = None, None, None
 
     def submit(self, fn, *args, key=None):
-        """投递任务；相同 key 已在队列中或队列已满时返回 False。"""
-        with self._pending_lock:
-            if key is not None and key in self._pending:
+        """Bound queue, deduplicate queued/running keyed jobs, report saturation."""
+        with self._cond:
+            if key is not None and (key in self._pending or key in self._active):
                 return False
-            if self._q.qsize() >= self._MAXQ:
-                if self.rejected < self._rejected_cap:
-                    self.rejected += 1
+            if len(self._q) >= self._MAXQ:
+                self.rejected = min(self._rejected_cap, self.rejected + 1)
                 return False
             if key is not None:
                 self._pending.add(key)
             if self.rejected > 0:
                 self.rejected -= 1
-        self._q.put((fn, args, key))
+            self._q.append((fn, args, key))
+            if not self._threads:
+                for i in range(self._worker_count):
+                    th = threading.Thread(target=self._loop, name=f"wp-thumb-{i+1}", daemon=True)
+                    self._threads.append(th)
+                    th.start()
+            self._cond.notify()
         return True
 
     def clear_rejected(self):
-        """本轮补投完成后清零拒收计数。"""
         with self._pending_lock:
             self.rejected = 0
 
     def cancel_pending(self, key):
-        """作废仍在队列中的任务键。"""
+        """Remove a queued job and its strong references; running jobs use generations."""
         if key is None:
-            return
-        with self._pending_lock:
+            return False
+        with self._cond:
+            if key not in self._pending:
+                return False
             self._pending.discard(key)
+            self._q = _ThumbQueue(task for task in self._q if task[2] != key)
+            return True
 
+
+
+
+def _cancel_thumb_retry(self):
+    job = getattr(self, "_thumb_retry_job", None)
+    self._thumb_retry_job = None
+    if job is not None:
+        try:
+            self.app.root.after_cancel(job)
+        except (tk.TclError, AttributeError):
+            pass
+
+def _schedule_thumb_retry(self):
+    if getattr(self, "_thumb_retry_job", None) is not None:
+        return
+    try:
+        self._thumb_retry_job = self.app.root.after(180, self._retry_visible_thumbs)
+    except (tk.TclError, AttributeError):
+        self._thumb_retry_job = None
+
+def _retry_visible_thumbs(self):
+    self._thumb_retry_job = None
+    if getattr(self.app, "_lb_open", False):
+        self._schedule_thumb_retry()
+    else:
+        self.schedule_virtualize()
 
 def render_empty_state(parent, icon, title, sub, actions=()):
     """在指定容器内绘制居中空态引导（手绘矢量图标 + 标题 + 说明 + 行动按钮）。"""

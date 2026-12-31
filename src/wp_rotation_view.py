@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
 """轮换页去框化高定视图组件与轮换/时段/历史回退控制器（弹窗迁入 wp_dialogs）。"""
+from wp_i18n import t as _trui
 import io
 import os
 import threading
 import time
 import tkinter as tk
-from PIL import Image, ImageDraw, ImageTk
+from PIL import Image, ImageDraw, ImageOps, ImageTk
 
 from wp_const import CS
 from wp_dialogs import _df, _pal, _wscale, open_sched_rule_dialog, show_history_dialog
@@ -16,7 +17,10 @@ import wp_scheduler as _wp_scheduler
 import wp_sources as _wp_sources
 from wp_theme import _hex2rgb, lerp_color
 import wp_util as _wp_util
-from wp_widgets import BrassScaleSlider, DotChoice, FlatButton, TactileSwitch
+from wp_widgets import BrassScaleSlider, FlatButton
+from wp_controls import CompactSwitch, RoundedButton, SegmentedControl
+from wp_i18n import t
+from wp_interactive_image import check_preview_pixels
 
 _MISSING = object()
 MODES = (
@@ -25,6 +29,11 @@ MODES = (
 )
 MODE_KEYS = tuple(k for k, _ in MODES)
 MODE_LABEL = dict(MODES)
+_MODE_EN = {"online": "Online", "favorites": "Favorites", "local": "Local", "mixed": "Mixed", "schedule": "Schedule"}
+
+
+def mode_label(key):
+    return t(MODE_LABEL.get(key, key), _MODE_EN.get(key, key))
 _ROT_STEPS = [
     (10, "10m"), (15, "15m"), (30, "30m"), (45, "45m"),
     (60, "1h"), (120, "2h"), (240, "4h"), (720, "12h"),
@@ -46,8 +55,8 @@ def _format_interval(minutes):
     except Exception:
         m = 60
     if m < 60:
-        return f"{m} 分钟"
-    return f"{m // 60} 小时" if m % 60 == 0 else f"{m // 60} 小时 {m % 60} 分"
+        return _trui(f"{m} 分钟", f'{m} min')
+    return _trui(f"{m // 60} 小时", f'{m // 60} hr') if m % 60 == 0 else _trui(f"{m // 60} 小时 {m % 60} 分", f'{m // 60} hr {m % 60} min')
 
 
 def _rotate_countdown_text(st, now=None):
@@ -74,9 +83,9 @@ def mode_status_text(st, match_fn=None, now=None):
             res = _quiet(match_fn, st)
             if isinstance(res, tuple) and len(res) == 2:
                 q, win = res
-        extra = (" · 此刻 %s %s" % (win, q)) if q else " · 此刻未命中时段，将回退在线池"
-    auto = "定时开" if st.get("auto_rotate") else "定时关"
-    text = "当前模式：%s（%s）%s" % (MODE_LABEL.get(mode, mode), auto, extra)
+        extra = (_trui(" · 此刻 %s %s", ' · Now %s %s') % (win, q)) if q else _trui(" · 此刻未命中时段，将回退在线池", ' · No active rule; use online pool')
+    auto = _trui("定时开", 'Scheduled on') if st.get("auto_rotate") else _trui("定时关", 'Scheduled off')
+    text = _trui("当前模式：%s（%s）%s", 'Mode: %s (%s)%s') % (mode_label(mode), auto, extra)
     if st.get("auto_rotate"):
         cd = _rotate_countdown_text(st, now=now)
         if cd:
@@ -89,9 +98,9 @@ def build_mode_section(parent, st, on_mode, status_var):
     pal, px = _pal(), int(16 * CS)
     card = tk.Frame(parent, bg=pal.card_bg)
     card.pack(fill="x", pady=(0, int(12 * CS)))
-    tk.Label(card, text="轮换模式", bg=pal.card_bg, fg=pal.ink, font=_df(15)).pack(
+    tk.Label(card, text=_trui("轮换模式", 'Rotation mode'), bg=pal.card_bg, fg=pal.ink, font=_df(15)).pack(
         anchor="w", padx=px, pady=(int(10 * CS), int(2 * CS)))
-    tk.Label(card, text="定时与「立即换」按此选图；「换图库」仍是收藏+成品单次快捷",
+    tk.Label(card, text=_trui("定时与「立即换」按此选图；「换图库」仍是收藏+成品单次快捷", 'Controls scheduled and next wallpaper; archive shortcut stays separate'),
              bg=pal.card_bg, fg=pal.muted, font=_df(12)).pack(anchor="w", padx=px, pady=(0, int(4 * CS)))
     status = tk.Label(card, textvariable=status_var, bg=pal.card_bg, fg=pal.muted,
                       font=_df(13), anchor="w", justify="left")
@@ -100,7 +109,7 @@ def build_mode_section(parent, st, on_mode, status_var):
     row.pack(fill="x", padx=px, pady=(0, int(10 * CS)))
     buttons = {}
     for key, title in MODES:
-        btn = FlatButton(row, text=title, command=lambda k=key: on_mode(k), bg=pal.elevated,
+        btn = FlatButton(row, text=mode_label(key), command=lambda k=key: on_mode(k), bg=pal.elevated,
                          fg=pal.ink, hover_bg=pal.border_hl, hover_fg=pal.ink, font=_df(13), padx=10, pady=5)
         btn.pack(side="left", padx=(0, int(6 * CS)))
         buttons[key] = btn
@@ -109,8 +118,15 @@ def build_mode_section(parent, st, on_mode, status_var):
 
 
 def paint_mode_buttons(buttons, mode):
-    """刷新模式按钮或去框化微点选项的激活态。"""
-    pal, mode = _pal(), str(mode or "online")
+    """刷新共享分段控件；兼容旧版独立按钮调用。"""
+    mode = str(mode or "online")
+    first = next(iter((buttons or {}).values()), None)
+    if isinstance(first, SegmentedControl):
+        target = mode if mode in MODE_KEYS else "online"
+        if first.get_value() != target:
+            first.set_value(target, notify=False)
+        return
+    pal = _pal()
     for key, btn in (buttons or {}).items():
         active = (key == mode)
         if hasattr(btn, "set_active"):
@@ -133,10 +149,10 @@ def build_history_section(parent, on_open):
     row.pack(fill="x", padx=int(16 * CS), pady=int(10 * CS))
     left = tk.Frame(row, bg=pal.card_bg)
     left.pack(side="left", fill="x", expand=True)
-    tk.Label(left, text="壁纸历史", bg=pal.card_bg, fg=pal.ink, font=_df(15)).pack(anchor="w")
-    tk.Label(left, text="最近 20 组，可按组回退到当时的多屏组合", bg=pal.card_bg,
+    tk.Label(left, text=_trui("壁纸历史", 'Wallpaper history'), bg=pal.card_bg, fg=pal.ink, font=_df(15)).pack(anchor="w")
+    tk.Label(left, text=_trui("最近 20 组，可按组回退到当时的多屏组合", 'Restore any of the last 20 multi-monitor sets'), bg=pal.card_bg,
              fg=pal.muted, font=_df(12)).pack(anchor="w", pady=(int(2 * CS), 0))
-    FlatButton(row, text="历史记录", command=on_open, bg=pal.elevated, fg=pal.ink,
+    FlatButton(row, text=_trui("历史记录", 'History'), command=on_open, bg=pal.elevated, fg=pal.ink,
                hover_bg=pal.hairline, hover_fg=pal.ink, font=_df(13), padx=16, pady=6).pack(
         side="right", padx=(int(12 * CS), 0))
     return card
@@ -183,13 +199,16 @@ def _render_fallback_scenery(w, h, pal):
 
 
 def _crop_cover(pil_img, tw, th):
-    iw, ih = pil_img.size
-    if iw <= 0 or ih <= 0:
-        return pil_img.resize((tw, th), Image.LANCZOS)
-    s = max(tw / iw, th / ih)
-    nw, nh = max(tw, int(round(iw * s))), max(th, int(round(ih * s)))
-    x0, y0 = (nw - tw) // 2, (nh - th) // 2
-    return pil_img.resize((nw, nh), Image.LANCZOS).crop((x0, y0, x0 + tw, y0 + th))
+    # Source-space crop avoids giant intermediate rasters for panoramas.
+    return ImageOps.fit(pil_img, (tw, th), method=Image.LANCZOS)
+
+
+def _decode_monitor(source, pixel_limit=80_000_000):
+    """Check headers before loading; reduce both axes, then correct EXIF orientation."""
+    with Image.open(source) as im:
+        check_preview_pixels(im, pixel_limit)
+        im.thumbnail((960, 960), Image.LANCZOS)
+        return ImageOps.exif_transpose(im).convert("RGB")
 
 
 class RotationController:
@@ -254,7 +273,7 @@ class RotationController:
         box = tk.Frame(page, bg=pal.win_bg)
         box.pack(fill="x", padx=int(72 * CS), pady=int(28 * CS))
 
-        tk.Label(box, text="自动放映", bg=pal.win_bg, fg=pal.ink, font=_df(24), anchor="w").pack(fill="x")
+        tk.Label(box, text=_trui("自动放映", 'Playback'), bg=pal.win_bg, fg=pal.ink, font=_df(24), anchor="w").pack(fill="x")
         status_var = getattr(app, "mode_status_var", None)
         if status_var is None:
             status_var = tk.StringVar(value=mode_status_text(app.st, _wp_rotation.match_schedule))
@@ -310,14 +329,14 @@ class RotationController:
             _quiet(reg, lambda _s=None: _on_resize(force=True))
 
         # 行 1 — 定时静默更替
-        r1 = _section_row(box, "定时静默更替", "在后台无感切换桌面风景，零弹窗打扰")
-        self.rot_switch = app.rot_switch = TactileSwitch(
+        r1 = _section_row(box, _trui("定时静默更替", 'Scheduled rotation'), _trui("在后台无感切换桌面风景，零弹窗打扰", 'Change the desktop quietly in the background'))
+        self.rot_switch = app.rot_switch = CompactSwitch(
             r1, value=bool((app.st or {}).get("auto_rotate", False)),
             command=self.on_rotate_toggle, bg=pal.win_bg)
         self.rot_switch.pack(side="right")
 
         # 行 2 — 画面停留时长
-        r2_top = _section_row(box, "画面停留时长")
+        r2_top = _section_row(box, _trui("画面停留时长", 'Interval'))
         cur_min = _quiet(int, (app.st or {}).get("interval_min", 60)) or 60
         self._interval_lbl = tk.Label(
             r2_top, text=_format_interval(cur_min), bg=pal.win_bg, fg=pal.brass, font=_df(13), anchor="e")
@@ -336,21 +355,19 @@ class RotationController:
         self._rot_slider.pack(fill="x", pady=(int(8 * CS), 0))
 
         # 行 3 — 选图策展策略
-        r3 = _section_row(box, "选图策略")
+        r3 = _section_row(box, _trui("选图策略", 'Selection mode'))
         opts = tk.Frame(r3, bg=pal.win_bg)
         opts.pack(side="right")
-        self._mode_buttons = {}
         cur_mode = str((app.st or {}).get("rotation_mode") or "online")
-        for key, title in MODES:
-            opt = DotChoice(opts, title, lambda k=key: self._set_rotation_mode(k),
-                            active=(key == cur_mode), bg=pal.win_bg)
-            opt.pack(side="left", padx=(int(10 * CS), 0))
-            self._mode_buttons[key] = opt
-        app._mode_buttons = self._mode_buttons
+        choice = SegmentedControl(opts, [(key, mode_label(key)) for key in MODE_KEYS],
+                                  value=cur_mode, on_change=self._set_rotation_mode, bg=pal.win_bg)
+        choice.pack(side="left", padx=(int(10 * CS), 0))
+        # Preserve the old key-indexed UI reference for theme/host consumers.
+        self._mode_buttons = app._mode_buttons = dict.fromkeys(MODE_KEYS, choice)
 
         # 行 4 — 按时段选主题
-        r4_top = _section_row(box, "时段主题规则", "按时间段匹配搜索主题词，未命中回退随机")
-        self.sched_switch = app.sched_switch = TactileSwitch(
+        r4_top = _section_row(box, _trui("时段主题规则", 'Time-based themes'), _trui("按时间段匹配搜索主题词，未命中回退随机", 'Use a theme during its time window; otherwise random'))
+        self.sched_switch = app.sched_switch = CompactSwitch(
             r4_top, value=bool((app.st or {}).get("theme_sched_on", False)),
             command=self.on_sched_toggle, bg=pal.win_bg)
         self.sched_switch.pack(side="right")
@@ -364,10 +381,10 @@ class RotationController:
 
         r4_act = tk.Frame(box, bg=pal.win_bg)
         r4_act.pack(fill="x")
-        FlatButton(r4_act, text="删除选中", command=self.sched_rule_del, bg=pal.win_bg, fg=pal.muted,
-                   hover_bg=pal.elevated, hover_fg=pal.ink, font=_df(13), padx=8, pady=3).pack(side="right")
-        FlatButton(r4_act, text="+ 添加时段", command=self.sched_rule_add, bg=pal.win_bg, fg=pal.brass,
-                   hover_bg=pal.elevated, hover_fg=pal.ink, font=_df(13), padx=8, pady=3).pack(
+        RoundedButton(r4_act, text=_trui("删除选中", 'Delete selected'), command=self.sched_rule_del,
+                      variant="secondary", host_bg=pal.win_bg).pack(side="right")
+        RoundedButton(r4_act, text=_trui("+ 添加时段", '+ Add rule'), command=self.sched_rule_add,
+                      variant="secondary", host_bg=pal.win_bg, fg=pal.brass).pack(
             side="right", padx=(0, int(8 * CS)))
 
         # 底部动作栏
@@ -376,9 +393,7 @@ class RotationController:
         foot.pack(fill="x", pady=(int(2 * CS), int(12 * CS)))
 
         def _thin_foot_btn(txt, cmd, padx_l=0):
-            b = FlatButton(foot, text=txt, command=cmd, bg=pal.win_bg, fg=pal.muted,
-                           hover_bg=pal.elevated, hover_fg=pal.ink, font=_df(13), padx=12, pady=6)
-            b.configure(highlightthickness=1, highlightbackground=pal.hairline, bd=0)
+            b = RoundedButton(foot, text=txt, command=cmd, variant="secondary", host_bg=pal.win_bg)
             b.pack(side="left", padx=(padx_l, 0))
 
         def _rotate_favs():
@@ -389,11 +404,11 @@ class RotationController:
                 except TypeError:
                     fn()
 
-        _thin_foot_btn("历史回退", self.show_wall_history)
-        _thin_foot_btn("换一张图库图", _rotate_favs, int(8 * CS))
-        FlatButton(foot, text="立即切换下一幅", command=getattr(app, "rotate_now", None) or (lambda: None),
-                   bg=pal.accent, fg=pal.accent_text, hover_bg=pal.accent_hl, hover_fg=pal.accent_text,
-                   font=_df(13), padx=18, pady=7).pack(side="right")
+        _thin_foot_btn(_trui("历史回退", 'History'), self.show_wall_history)
+        _thin_foot_btn(_trui("换一张图库图", 'Next from archive'), _rotate_favs, int(8 * CS))
+        RoundedButton(foot, text=_trui("立即切换下一幅", 'Next wallpaper'),
+                      command=getattr(app, "rotate_now", None) or (lambda: None),
+                      variant="primary", host_bg=pal.win_bg).pack(side="right")
 
         self._refresh_mode_status()
         return page
@@ -423,36 +438,29 @@ class RotationController:
         return (None, None, None, title)
 
     def _load_monitor_async(self, cache_key, file_path, sid):
-        """在后台线程解码本地大图并缩小至宽 960px，避免主线程卡顿。"""
-        if self._mon_loading_key == cache_key:
+        """Single worker for local previews; discard results for superseded sources."""
+        if self._mon_loading_key is not None:
             return
         self._mon_loading_key = cache_key
         app = self.app
 
         def _work():
             pil_img = None
-            if file_path and os.path.isfile(file_path):
-                try:
-                    with Image.open(file_path) as im:
-                        rgb = im.convert("RGB")
-                        if rgb.width > 960:
-                            rgb = rgb.resize((960, max(1, int(round(rgb.height * (960 / rgb.width))))), Image.LANCZOS)
-                        pil_img = rgb
-                except Exception:
-                    pil_img = None
-            if pil_img is None and sid:
-                try:
-                    data = _wp_sources.load_cached_thumb(sid)
-                    if data:
-                        with Image.open(io.BytesIO(data)) as im:
-                            pil_img = im.convert("RGB")
-                except Exception:
-                    pil_img = None
+            try:
+                with open(file_path, "rb") as stream:
+                    if not 0 < os.fstat(stream.fileno()).st_size <= 50 * 1024 * 1024:
+                        raise OSError("image exceeds monitor byte limit")
+                    pil_img = _decode_monitor(stream)
+            except Exception:
+                pass  # no remote SID fallback for an existing local path
 
             def _apply():
-                if self._mon_loading_key == cache_key:
-                    self._mon_loading_key = None
-                if pil_img is not None:
+                if self._mon_loading_key != cache_key:
+                    return
+                self._mon_loading_key = None
+                if self._resolve_monitor_source()[0] != cache_key:
+                    self.refresh_monitor_preview()  # load latest source instead
+                elif pil_img is not None:
                     self._monitor_cache = (cache_key, pil_img)
                     self.refresh_monitor_preview()
 
@@ -479,18 +487,16 @@ class RotationController:
         elif cache_key is not None:
             if file_path:
                 self._load_monitor_async(cache_key, file_path, sid)
-                pil_img = self._monitor_cache[1]
             elif sid:
                 try:
                     data = _wp_sources.load_cached_thumb(sid)
                     if data:
-                        with Image.open(io.BytesIO(data)) as im:
-                            pil_img = im.convert("RGB")
+                        pil_img = _decode_monitor(io.BytesIO(data), 2_000_000)
                         self._monitor_cache = (cache_key, pil_img)
                 except Exception:
                     pil_img = None
         pil_img = _render_fallback_scenery(sw, sh, pal) if pil_img is None else _crop_cover(pil_img, sw, sh)
-        return pil_img, (title[:22] or "当前桌面风景")
+        return pil_img, (title[:22] or _trui("当前桌面风景", 'Current desktop'))
 
     def refresh_monitor_preview(self):
         """重绘微缩桌面显示器实景框。"""
@@ -545,7 +551,7 @@ class RotationController:
             app.st.pop("rotate_fused", None)
         self._refresh_mode_status()
         app._refresh_tray_status()
-        if app._save_then("已开启定时自动换壁纸" if on else "已关闭定时自动换壁纸") is False:
+        if app._save_then(t("已开启定时自动换壁纸", "Automatic wallpaper rotation enabled") if on else t("已关闭定时自动换壁纸", "Automatic wallpaper rotation disabled")) is False:
             for k, v in snap.items():
                 app.st.pop(k, None) if v is _MISSING else app.st.__setitem__(k, v)
             _sync_widgets(prev_on)
@@ -648,7 +654,7 @@ class RotationController:
             self._refresh_mode_status()
             _quiet(self._refresh_sched_list)
             return False
-        app._set_status("轮换模式已切换为：%s" % MODE_LABEL.get(mode, mode))
+        app._set_status(_trui("轮换模式已切换为：%s", 'Rotation mode: %s') % mode_label(mode))
         tray_fn = getattr(app, "_refresh_tray_status", None)
         if callable(tray_fn):
             _quiet(tray_fn)
@@ -699,7 +705,7 @@ class RotationController:
 
         def _on_add(f, t, q):
             if not q:
-                app.status_var.set("请输入主题词")
+                app.status_var.set(_trui("请输入主题词", 'Enter a theme'))
                 return False
             rules = app.st.setdefault("theme_sched_rules", [])
             backup = [dict(r) if isinstance(r, dict) else r for r in rules]
@@ -729,7 +735,7 @@ class RotationController:
             return
         sel = list(lb.curselection())
         if not sel:
-            app.status_var.set("先在列表里选中一条时段再删除")
+            app.status_var.set(_trui("先在列表里选中一条时段再删除", 'Select a time rule first'))
             return
         rules = app.st.get("theme_sched_rules", []) or []
         mapping = self._sched_row_idx or getattr(app, "_sched_row_idx", None) or list(range(len(rules)))
@@ -767,7 +773,7 @@ class RotationController:
         self.app._ui(lambda m=msg: self.app.status_var.set(m)) if ui else self.app.status_var.set(msg)
 
     def _history_save_fail_text(self):
-        base = "桌面已经变更，但历史没有保存，可重试"
+        base = _trui("桌面已经变更，但历史没有保存，可重试", 'Wallpaper changed, but history was not saved')
         reason = _quiet(self.app._settings_block_text, "") or ""
         return ("%s（%s）" % (base, reason)) if reason else base
 
@@ -790,7 +796,7 @@ class RotationController:
         self._set_wall_history(pending.get("committed"))
         if app.save() is not False:
             app._history_save_pending = None
-            self._history_status("已回到：%s%s" % (pending.get("label") or "", pending.get("note") or ""), ui)
+            self._history_status(_trui("已回到：%s%s", 'Restored: %s%s') % (pending.get("label") or "", pending.get("note") or ""), ui)
         else:
             self._set_wall_history(pending.get("original"))
             self._history_status(self._history_save_fail_text(), ui)
@@ -800,7 +806,7 @@ class RotationController:
         app, committed = self.app, self._copy_wall_history()
         if app.save() is not False:
             app._history_save_pending = None
-            self._history_status("已回到：%s%s" % (label, note or ""), ui)
+            self._history_status(_trui("已回到：%s%s", 'Restored: %s%s') % (label, note or ""), ui)
             return True
         self._set_wall_history(original)
         entry = entry if isinstance(entry, dict) else {}
@@ -832,7 +838,7 @@ class RotationController:
     def _restore_history_bg(self, entry):
         app, lock = self.app, self.app._apply_lock
         if not lock.acquire(blocking=False):
-            app._ui(lambda: app.status_var.set("上一个还在进行中，请稍候…"))
+            app._ui(lambda: app.status_var.set(_trui("上一个还在进行中，请稍候…", 'Previous operation is still running…')))
             return
         try:
             app.st["rotate_inflight"] = time.time()
@@ -847,7 +853,7 @@ class RotationController:
             self._notify_wall_applied()
         except Exception as e:
             log(f"restore history fail: {e}")
-            app._ui(lambda err=e: app.status_var.set("回退失败: %s" % str(err)[:80]))
+            app._ui(lambda err=e: app.status_var.set(_trui("回退失败: %s", 'Restore failed: %s') % str(err)[:80]))
         finally:
             self._release_apply(lock)
 
@@ -856,11 +862,11 @@ class RotationController:
         app = self.app
         hist = app.st.get("wall_history") or []
         if not app._history_save_pending and len(hist) < 2:
-            app.status_var.set("没有更早的壁纸可回退")
+            app.status_var.set(_trui("没有更早的壁纸可回退", 'No earlier wallpaper to restore'))
             return
         lock = app._apply_lock
         if not lock.acquire(blocking=False):
-            app.status_var.set("上一个还在进行中，请稍候…")
+            app.status_var.set(_trui("上一个还在进行中，请稍候…", 'Previous operation is still running…'))
             return
         try:
             app.st["rotate_inflight"] = time.time()
@@ -869,14 +875,14 @@ class RotationController:
                 self._notify_wall_applied()
                 return
             if len(app.st.get("wall_history") or []) < 2:
-                app.status_var.set("没有更早的壁纸可回退")
+                app.status_var.set(_trui("没有更早的壁纸可回退", 'No earlier wallpaper to restore'))
                 return
             original = self._copy_wall_history()
             try:
                 note = _wp_history.undo(app.st)
             except Exception as e:
                 log(f"undo wallpaper fail: {e}")
-                app.status_var.set(f"回退失败: {str(e)[:80]}")
+                app.status_var.set(_trui(f"回退失败: {str(e)[:80]}", f'Restore failed: {str(e)[:80]}'))
                 return
             top = (app.st.get("wall_history") or [{}])[-1]
             label = str(top.get("label") or "")[:24] if isinstance(top, dict) else ""

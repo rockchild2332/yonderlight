@@ -1,4 +1,4 @@
-# Echo's Wallpaper v2.17.0
+# Yonderlight · 彼方 v2.20.6
 
 <p><img src="src/app.ico" alt="Echo's Wallpaper icon" width="64" height="64"></p>
 
@@ -15,7 +15,11 @@ The dark vinyl gallery, with the featured wallpaper, rotation interval and films
 
 **English** | [中文](#中文)
 
-Echo's Wallpaper is a Windows desktop application for discovering, previewing, collecting, and automatically rotating wallpapers. It is built with Python, Tkinter, and Pillow, supports multiple monitors, and works with several wallpaper sources that do not require an API key.
+Yonderlight · 彼方 (formerly Echo's Wallpaper) is a Windows desktop application for discovering, previewing, collecting, and automatically rotating wallpapers. It is built with Python, Tkinter, and Pillow, supports multiple monitors, and works with several wallpaper sources that do not require an API key.
+
+## What's new in v2.20.6
+
+Since v2.17.0 the app was renamed from Echo's Wallpaper to Yonderlight · 彼方. The 2.18–2.20 releases add system/Chinese/English interface switching, artwork captions, unified rounded controls, higher-resolution lightbox caching, and search, loading, and empty-result fixes shared by the light and dark themes. Existing install paths, settings, and favorites stay compatible.
 
 ## Features
 
@@ -47,7 +51,7 @@ API keys are stored in the local `settings.json` file. Do not share or commit th
 The entry point assembles the Tkinter interface. Discovery, search, and rotation modules request images through a source registry, and the source adapters use a shared network layer. Manual changes and automatic rotation share one download-and-apply pipeline that calls the Windows wallpaper API.
 
 ~~~text
-echo-wallpaper/
+yonderlight/
 ├── src/
 │   ├── wallpaper_picker_gui.py   # Entry point and window assembly
 │   ├── wp_*_view.py              # Search, gallery, rotation, settings and pages
@@ -66,7 +70,10 @@ echo-wallpaper/
 │   ├── wp_net.py                 # HTTP requests, rate limits and proxies
 │   ├── wp_net_policy.py          # Per-domain direct/proxy policy
 │   ├── wp_settings.py            # Settings and library persistence
-│   ├── wp_const.py               # Version and application paths
+│   ├── wp_const.py               # Version, brand and application paths
+│   ├── wp_controls*.py           # Shared buttons, segmented controls and inputs
+│   ├── wp_caption_*.py           # Artwork captions and caption sources
+│   ├── wp_about_view.py          # About view
 │   └── app.ico                   # Application icon
 ├── tests/                        # Standalone regression tests
 ├── tools/                        # Testing, packaging and installation
@@ -79,11 +86,11 @@ echo-wallpaper/
 
 ## Installation and running from source
 
-Echo's Wallpaper targets Windows. It requires Python 3.13 or later with Tkinter and has been tested with Python 3.14.
+Yonderlight · 彼方 targets Windows. It requires Python 3.13 or later with Tkinter and has been tested with Python 3.14.
 
 ~~~powershell
-git clone https://github.com/rockchild2332/echo-wallpaper.git
-cd echo-wallpaper
+git clone https://github.com/rockchild2332/yonderlight.git
+cd yonderlight
 py -3.14 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
@@ -143,7 +150,7 @@ The source code is released under the [MIT License](LICENSE). Wallpapers retriev
 
 ## 中文
 
-**Echo's Wallpaper** 是一款 Windows 桌面壁纸应用，用于发现、预览、收藏和自动更换壁纸。项目使用 Python、Tkinter 和 Pillow 开发，支持多显示器；不配置 API Key 也可以使用多个免密钥图源。
+**Yonderlight · 彼方**（原 Echo's Wallpaper）是一款 Windows 桌面壁纸应用，用于发现、预览、收藏和自动更换壁纸。项目使用 Python、Tkinter 和 Pillow 开发，支持多显示器；不配置 API Key 也可以使用多个免密钥图源。
 
 ### 界面截图
 
@@ -154,6 +161,10 @@ The source code is released under the [MIT License](LICENSE). Wallpapers retriev
 暗色黑胶展厅，展示精选壁纸、轮换间隔与底部胶片条：
 
 ![Echo's Wallpaper — 暗色黑胶展厅](docs/screenshots/dark-gallery.png)
+
+### v2.20.6 更新要点
+
+自 v2.17.0 以来，应用由 Echo's Wallpaper 更名为 Yonderlight · 彼方。2.18 至 2.20 增加了跟随系统 / 简体中文 / English 的界面切换、作品导览短语、统一圆角控件、更高分辨率的灯箱缓存，以及浅色与暗色主题共用的搜索、加载和空结果修复。原有安装路径、配置和收藏保持兼容。
 
 ### 功能
 
@@ -189,8 +200,8 @@ API Key 保存在本地 `settings.json` 中，请勿分享或提交此文件。
 本项目面向 Windows，需要带 Tkinter 的 Python 3.13 或更高版本，已在 Python 3.14 上测试。
 
 ~~~powershell
-git clone https://github.com/rockchild2332/echo-wallpaper.git
-cd echo-wallpaper
+git clone https://github.com/rockchild2332/yonderlight.git
+cd yonderlight
 py -3.14 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt

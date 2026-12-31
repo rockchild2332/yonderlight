@@ -6,7 +6,6 @@ import random
 
 from wp_const import atomic_write
 from wp_net import log
-import wp_sources as _S
 
 THUMB_SRC_W, THUMB_SRC_H = 640, 360
 
@@ -23,6 +22,7 @@ def picsum_thumb_url(sid):
 
 def _picsum_item_from_api(it):
     """Picsum 单条 JSON → item；脏数据或非法 id 返回 None。"""
+    import wp_sources as _S  # resolved lazily to keep provider imports independent
     if not isinstance(it, dict):
         return None
     pid = str(it.get("id") or "").strip()
@@ -31,9 +31,11 @@ def _picsum_item_from_api(it):
     sid = f"p{pid}"
     if not _S._is_valid_sid(sid):
         return None
+    from wp_caption_source import canonical_photo
     return {
         "sid": sid,
         "author": str(it.get("author") or ""),
+        "source_page": canonical_photo(it.get("url")),
         "thumb": f"https://picsum.photos/id/{pid}/{THUMB_SRC_W}/{THUMB_SRC_H}",
         "full": f"https://picsum.photos/id/{pid}/{{w}}/{{h}}",
         "label": f"#{pid}",
@@ -43,6 +45,7 @@ def _picsum_item_from_api(it):
 
 
 def picsum_search(page):
+    import wp_sources as _S  # resolved lazily to keep provider imports independent
     raw = _S.http_get(f"https://picsum.photos/v2/list?page={page}&limit=36")
     items = json.loads(raw.decode("utf-8", "replace"))
     if not isinstance(items, list):
@@ -54,6 +57,7 @@ def picsum_search(page):
 
 def _read_picsum_catalog_disk():
     """读取 Picsum 全量清单（优先命中内存 mtime/size 缓存，返回浅拷贝）。"""
+    import wp_sources as _S  # resolved lazily to keep provider imports independent
     path = _S.CATALOG_FILE
     if not os.path.exists(path):
         return None
@@ -78,6 +82,7 @@ def _read_picsum_catalog_disk():
 
 def picsum_catalog():
     """全量清单（~1000 张）内存与落盘双层缓存，单飞拉取并记录网络失败状态。"""
+    import wp_sources as _S  # resolved lazily to keep provider imports independent
     cached = _read_picsum_catalog_disk()
     if cached is not None:
         _S._PICSUM_CAT_NET_FAIL = False
@@ -127,6 +132,7 @@ def picsum_catalog():
 
 def picsum_discover(n=36, exclude=None):
     """从全量清单随机抽取 n 张（优先未看池再用已看池补齐，网络失败不二次超时）。"""
+    import wp_sources as _S  # resolved lazily to keep provider imports independent
     exclude = set(exclude or [])
     n = max(0, int(n or 0))
     if n <= 0:

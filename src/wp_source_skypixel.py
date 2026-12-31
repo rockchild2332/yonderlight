@@ -7,7 +7,6 @@ import time
 import urllib.parse
 
 from wp_net import log, net_epoch, ordinary_cooling
-import wp_sources as _S
 
 _SK_TAGS = {
     "mountain": "mountain", "peaks": "mountain", "summit": "mountain", "snow mountain": "snow",
@@ -54,17 +53,20 @@ def _sk_to_tag(q):
 
 
 def _sk_cooling():
+    import wp_sources as _S  # resolved lazily to keep provider imports independent
     return ordinary_cooling(_S._SK_FAIL_AT, _S._SK_FAIL_EPOCH, 300)
 
 
 def skypixel_fail():
     """SkyPixel 失败打点进入冷却。"""
+    import wp_sources as _S  # resolved lazily to keep provider imports independent
     _S._SK_FAIL_AT = time.time()
     _S._SK_FAIL_EPOCH = net_epoch()
 
 
 def skypixel_search(query="", n=12, page=1):
     """按 tag 拉取 SkyPixel 2K+ 摄影图，冷却期内短路返回空。"""
+    import wp_sources as _S  # resolved lazily to keep provider imports independent
     if _S._sk_cooling():
         return []
     tag = _sk_to_tag(query)
@@ -122,6 +124,7 @@ def skypixel_search(query="", n=12, page=1):
 
 def skypixel_random_items(n=12, exclude=None):
     """随机抽取 2 个 tag 并行拉取并去重（设 soft_timeout，全失败且无结果才冷却）。"""
+    import wp_sources as _S  # resolved lazily to keep provider imports independent
     exclude = set(exclude or [])
     tags = random.sample(_SK_RANDOM_TAGS, min(2, len(_SK_RANDOM_TAGS)))
     status = {}

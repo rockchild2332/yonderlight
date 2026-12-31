@@ -15,8 +15,9 @@ from wp_theme import _hex2rgb, lerp_color
 from wp_util import CARD_PAD, _toplevel_hwnd, current_win_scale, dyn_font
 import wp_util as _wp_util
 
-Q_PLACEHOLDER_ZH = "搜索风景、山川、星空…  ( / )"
-Q_PLACEHOLDER_EN = "Search landscapes, mountains, stars…  ( / )"
+Q_PLACEHOLDER_ZH = Q_PLACEHOLDER_EN = "What light through yonder window breaks?"
+_OLD_PLACEHOLDERS = ("此刻想看怎样的风景？", "What scenery calls to you today?",
+                     "搜索风景、山川、星空…  ( / )", "Search landscapes, mountains, stars…  ( / )")
 
 
 def q_placeholder():
@@ -26,7 +27,7 @@ def q_placeholder():
 
 def is_placeholder_text(text):
     """判断文本是否为任一语言版本的搜索框占位提示词。"""
-    return str(text or "") in (Q_PLACEHOLDER_ZH, Q_PLACEHOLDER_EN)
+    return str(text or "") in (Q_PLACEHOLDER_ZH, Q_PLACEHOLDER_EN, *_OLD_PLACEHOLDERS)
 
 
 def _quiet(fn, *args, **kwargs):
@@ -138,17 +139,46 @@ def build_search_input_row(parent, host, pal, font_px, icon_base_px, line_pady):
             st_ic["photo"] = ImageTk.PhotoImage(im.convert("RGB"))
             icon_lbl.configure(bg=c_bg, image=st_ic["photo"])
             icon_lbl.image = st_ic["photo"]
+            paint_author()
         except tk.TclError:
             pass
 
     host._paint_search_icon = _paint_icon
-    _paint_icon()
 
-    host.q_entry = tk.Entry(
+    entry = host.q_entry = tk.Entry(
         row, textvariable=host.q_var, bd=0, bg=pal.win_bg, fg=pal.ink,
         insertbackground=pal.brass, font=dyn_font(font_px), highlightthickness=0,
     )
-    host.q_entry.pack(side="left", fill="x", expand=True)
+    entry.pack(side="left", fill="x", expand=True)
+    def hint_label(text, size, fade):
+        lbl = tk.Label(row, text=text, bg=pal.win_bg, fg=lerp_color(pal.muted, pal.win_bg, fade),
+                       font=dyn_font(size), bd=0, padx=0, pady=0, anchor="w", cursor="xterm")
+        lbl.bind("<Button-1>", lambda _e: host._focus_search())
+        return lbl
+    ghost = host._search_quote_lbl = hint_label(q_placeholder(), font_px, 0.13)
+    author = host._search_author_lbl = hint_label(t("— 莎士比亚", "— William Shakespeare"), 11, 0.16)
+    def paint_author(_e=None):
+        """空输入时用引文浮层（不写入 q_var）；窄窗保留光标及真实输入空间。"""
+        try:
+            raw, width = host.q_var.get(), entry.winfo_width()
+            inset = max(4, int(6 * CS)) if not raw else 0
+            quote_w = dyn_font(font_px).measure(q_placeholder())
+            if not raw and width > inset:
+                ghost.place(in_=entry, x=inset, rely=0.5, anchor="w", width=min(quote_w + 2, width - inset))
+                ghost.lift()
+            else:
+                ghost.place_forget()
+            x = inset + quote_w + int(12 * CS)
+            if (not raw or (getattr(host, "_ph_active", False) and raw == q_placeholder())) and x + author.winfo_reqwidth() + int(4 * CS) <= width:
+                author.place(in_=entry, x=x, rely=0.5, anchor="w")
+                author.lift()
+            else:
+                author.place_forget()
+        except tk.TclError:
+            pass
+    host._paint_search_author = paint_author
+    entry.bind("<Configure>", paint_author, add="+")
+    _paint_icon()
 
     st_cl = {"hover": False, "bg": pal.win_bg, "sc": current_win_scale(), "photo": None}
     clr_lbl = tk.Label(row, bg=pal.win_bg, cursor="hand2", padx=int(4 * CS), pady=int(2 * CS))
@@ -317,6 +347,9 @@ class SearchController:
 
     def paint_chips(self):
         app = self.app
+        reset_status = getattr(app, "_set_parchment_search_status", None)
+        if callable(reset_status):
+            reset_status("")
         cur_filter = getattr(app, "_src_filter", "all")
         for key, chip in self._chip_widgets.items():
             chip.set_active(key == cur_filter)
@@ -379,6 +412,9 @@ class SearchController:
                     btn.pack(side="right", padx=(int(6 * CS), 0))
             elif btn.winfo_manager():
                 btn.pack_forget()
+            paint_author = getattr(app, "_paint_search_author", None)
+            if callable(paint_author):
+                paint_author()
         except tk.TclError:
             pass
 
@@ -414,6 +450,7 @@ class SearchController:
             sbar,
             getattr(app, "_search_row", None),
             getattr(app, "q_entry", None),
+            getattr(app, "_search_quote_lbl", None), getattr(app, "_search_author_lbl", None),
             getattr(app, "chips_row", None),
             self._sep_lbl,
             self._search_back_lbl,
@@ -461,17 +498,19 @@ class SearchController:
             qv.set(ph)
         qe = getattr(app, "q_entry", None)
         if qe is not None:
-            _quiet(qe.configure, fg=_wp_theme.current_palette().muted)
+            pal = _wp_theme.current_palette()
+            _quiet(qe.configure, fg=lerp_color(pal.muted, pal.win_bg, 0.13))
         self.sync_clear_btn()
 
     def ph_off(self):
         app = self.app
-        if not self._ph_active and not getattr(app, "_ph_active", False):
+        qv = getattr(app, "q_var", None)
+        if (not self._ph_active and not getattr(app, "_ph_active", False)
+                and not is_placeholder_text(_quiet(qv.get) if qv is not None else None)):
             self.sync_clear_btn()
             return
         self._ph_active = False
         app._ph_active = False
-        qv = getattr(app, "q_var", None)
         if qv is not None:
             qv.set("")
         qe = getattr(app, "q_entry", None)
@@ -525,7 +564,7 @@ class SearchController:
         return False
 
     def record_search_history(self, q):
-        if not q or not str(q).strip():
+        if not q or not str(q).strip() or is_placeholder_text(str(q).strip()):
             return
         q = str(q).strip()
         hist = self.app.st.setdefault("search_history", [])
@@ -731,7 +770,7 @@ class SearchController:
             if hdr_mix is not None:
                 if key == "mix":
                     _quiet(hdr_mix.pack, side="top", fill="x", padx=cur_px,
-                           pady=(int(14 * CS), int(6 * CS)), **_before(grid_wrap))
+                           pady=(int(8 * CS), int(6 * CS)), **_before(grid_wrap))
                 else:
                     _quiet(hdr_mix.pack_forget)
                     self.q_hist_hide()
@@ -765,7 +804,7 @@ class SearchController:
                 if hdr_mix not in slaves or (grid_wrap in slaves and slaves.index(hdr_mix) > slaves.index(grid_wrap)):
                     _quiet(hdr_mix.pack_forget)
                     _quiet(hdr_mix.pack, side="top", fill="x", padx=cur_px,
-                           pady=(int(14 * CS), int(6 * CS)), before=grid_wrap)
+                           pady=(int(8 * CS), int(6 * CS)), before=grid_wrap)
                 if cap_bar is not None:
                     slaves = list(_quiet(app.gallery.pack_slaves) or ())
                     if cap_bar not in slaves or (grid_wrap in slaves and slaves.index(cap_bar) > slaves.index(grid_wrap)):

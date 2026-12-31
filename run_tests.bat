@@ -25,8 +25,8 @@ echo Running tests, please wait. Do not click the test windows...
 echo == RUN START %DATE% %TIME% == > "%LOG%"
 echo PROJ=%~dp0 >> "%LOG%"
 echo PY_LAUNCHER=%PY_LAUNCHER% >> "%LOG%"
-%PY_LAUNCHER% -c "import sys,PIL;print('python',sys.version);print('pillow',PIL.__version__)" >> "%LOG%" 2>&1
-if errorlevel 1 (
+%PY_LAUNCHER% -c "import sys,PIL;assert sys.version_info >= (3,13);print('python',sys.version);print('pillow',PIL.__version__)" >> "%LOG%" 2>&1
+if not "%ERRORLEVEL%"=="0" (
     echo [FAIL] python launcher or pillow not available >> "%LOG%"
     echo [FAIL] python launcher or pillow not available
     echo Done. rc=1  Log: %LOG%

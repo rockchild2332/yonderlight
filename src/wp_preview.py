@@ -6,15 +6,141 @@ import threading
 import time
 import tkinter as tk
 
-from PIL import Image, ImageTk
+from PIL import Image, ImageTk, ImageOps
 
 from wp_const import CS, IS_WIN, atomic_write
 from wp_i18n import format_item_caption, resolve_item_caption_async, t
+from wp_caption_view import shared_caption
+from wp_latest_jobs import LatestJobPool
+
+_PREVIEW_JOBS = LatestJobPool(2, "wp-preview")
 from wp_net import http_get as _default_http_get
-from wp_net import log
-from wp_sources import full_url, load_cached_thumb, preview_cache_path, _gc_preview_cache
+from wp_net import RequestCancelled, log
+from wp_interactive_image import check_cancelled, interactive_download, write_active, check_preview_pixels
+from wp_sources import full_url, load_cached_thumb, _gc_preview_cache
+from wp_preview_cache import (classify_image_request, local_image_path, lightbox_cache_path,
+                              legacy_preview_path, read_active, failure_cooling,
+                              mark_preview_failure, clear_preview_failure)
 from wp_util import current_win_scale, dyn_font
 from wp_widgets import FlatButton
+
+
+def _update_quality_label(label, caption, note, scale):
+    """Only a degraded/temporary preview needs an extra line in the lightbox."""
+    label.configure(text=note)
+    if note and not label.winfo_manager():
+        label.pack(anchor="w", pady=(int(3 * CS * min(scale, 1.15)), 0),
+                   **({"before": caption} if caption is not None else {}))
+    elif not note and label.winfo_manager():
+        label.pack_forget()
+
+
+def _decode_hi(data, max_w, max_h, *, orient=False):
+    """Decode a bounded RGB preview without fully decoding oversized RGB JPEGs."""
+    with Image.open(io.BytesIO(data)) as im:
+        check_preview_pixels(im)
+        if orient:
+            # Apply EXIF orientation before computing the displayed aspect ratio.
+            im.draft("RGB", (max(max_w, max_h), max(max_w, max_h)))
+            hi = ImageOps.exif_transpose(im).convert("RGB")
+            hi.thumbnail((max_w, max_h), Image.LANCZOS)
+            return hi
+        if im.format == "JPEG" and im.mode == "RGB":
+            # thumbnail computes the target from the original size, then uses JPEG draft.
+            im.thumbnail((max_w, max_h), Image.LANCZOS)
+            return im.convert("RGB")
+        im.load()
+        hi = im.convert("RGB")
+    hi.thumbnail((max_w, max_h), Image.LANCZOS)
+    return hi
+
+
+def _load_preview_image(item, url, max_w, max_h, event, download, publish):
+    """Fetch/validate one selection. publish(image, status) may emit legacy then exact.
+    No remote cache or transport is involved in local/missing-local requests.
+    A decoded original response is an exact cache entry, irrespective of its resolution.
+    """
+    def emit(image, status):
+        check_cancelled(event)
+        publish(image, status)
+
+    def read_image(path, *, orient=False):
+        data = read_active(path, event)
+        check_cancelled(event)
+        image = _decode_hi(data, max_w, max_h, orient=True) if orient else _decode_hi(data, max_w, max_h)
+        check_cancelled(event)
+        return image
+
+    check_cancelled(event)
+    kind = classify_image_request(item, url)
+    if kind in ("missing_local", "invalid_remote"):
+        emit(None, "missing_local" if kind == "missing_local" else "fallback")
+        return
+    if kind == "local":
+        try:
+            emit(read_image(local_image_path(item, url), orient=True), "local")
+        except RequestCancelled:
+            raise
+        except Exception:
+            emit(None, "missing_local")
+        return
+
+    # Path validation may refuse unsafe sid/symlink caches; remote display still works
+    # without touching either cache in that case.
+    try:
+        exact = lightbox_cache_path(item, url)
+        legacy = legacy_preview_path(item, url)
+    except (ValueError, OSError):
+        exact, legacy = "", ""
+    if exact:
+        try:
+            if os.path.isfile(exact):
+                emit(read_image(exact), "exact")
+                clear_preview_failure(exact)
+                return
+        except RequestCancelled:
+            raise
+        except Exception:
+            pass  # one fresh request may repair a corrupt exact entry
+
+    if legacy:
+        try:
+            if os.path.isfile(legacy):
+                emit(read_image(legacy), "legacy")
+        except RequestCancelled:
+            raise
+        except Exception:
+            pass
+
+    check_cancelled(event)
+    if failure_cooling(exact):
+        emit(None, "fallback")
+        return
+    try:
+        data = interactive_download(download, _default_http_get, url, event, timeout=60)
+        image = _decode_hi(data, max_w, max_h)
+        check_cancelled(event)
+    except RequestCancelled:
+        raise
+    except Exception as ex:
+        check_cancelled(event)
+        mark_preview_failure(exact)
+        log(f"preview hi download fail: {ex}")
+        emit(None, "fallback")
+        return
+
+    clear_preview_failure(exact)
+    if exact:
+        try:
+            write_active(exact, data, event, writer=atomic_write)
+            check_cancelled(event)
+            _gc_preview_cache()
+        except RequestCancelled:
+            raise
+        except OSError as ex:
+            check_cancelled(event)
+            log(f"preview write fail {ex}")
+    emit(image, "source")
 
 
 def _monitor_bounds_for(root, fallback_widget):
@@ -132,12 +258,13 @@ def open_preview(host, item, download=None):
         raise
     start_cx, start_cy = sx - mx + sw / 2, sy - my + sh / 2
 
+    preview_owner = object()
     state = {
         "img": None, "ph": None, "buf_img": None, "img_item": None, "prev_box": None,
         "anim": False, "closing": False, "destroyed": False, "opened": False, "cleaned": False,
-        "bar": None, "bar_item": None, "caption_lbl": None, "anim_after_id": None,
-        "item": item, "idx": None, "nav_gen": 0,
-        "loading": None, "failed": False, "wheel_ts": -1.0,
+        "bar": None, "bar_item": None, "caption_lbl": None, "quality_lbl": None, "anim_after_id": None,
+        "item": item, "idx": None, "nav_gen": 0, "cancel_event": threading.Event(),
+        "loading": None, "failed": False, "wheel_ts": -1.0, "quality_note": "",
     }
     tw, th = int(cw * 0.76), int(chh * 0.68)
     img_cy = chh * 0.465
@@ -268,6 +395,7 @@ def open_preview(host, item, download=None):
 
     def _clear_bar():
         state["caption_lbl"] = None
+        state["quality_lbl"] = None
         if state["bar_item"] is not None:
             try:
                 cv.delete(state["bar_item"])
@@ -286,6 +414,8 @@ def open_preview(host, item, download=None):
         if state["cleaned"]:
             return
         state["cleaned"] = True
+        state["cancel_event"].set()
+        _PREVIEW_JOBS.cancel(preview_owner)
         state["closing"] = True
         state["destroyed"] = True
         aid = state["anim_after_id"]
@@ -320,6 +450,8 @@ def open_preview(host, item, download=None):
         if state["closing"]:
             return
         state["closing"] = True
+        state["cancel_event"].set()
+        _PREVIEW_JOBS.cancel(preview_owner)
         was_animating = state["anim"]
         if state["anim_after_id"] is not None:
             try:
@@ -387,13 +519,17 @@ def open_preview(host, item, download=None):
         sub_txt = "  ·  ".join(sub_parts) or str(cur.get("sid") or "")
         tk.Label(meta, text=sub_txt, bg="#141414", fg="#8E8C88",
                  font=dyn_font(13), anchor="w").pack(anchor="w", pady=(int(2 * CS * sc_pad), 0))
-        cap_txt = format_item_caption(cur, max_chars=110)
+        quality_lbl = tk.Label(meta, text=state["quality_note"], bg="#141414", fg="#B0A99F",
+                               font=dyn_font(11), anchor="w")
+        state["quality_lbl"] = quality_lbl
+        cap_txt = shared_caption(host, cur, max_chars=110) or format_item_caption(cur, max_chars=110)
         cap_wrap = max(int(240 * CS), min(int(cw * 0.42), int(580 * CS)))
         cap_lbl = tk.Label(
             meta, text=cap_txt, bg="#141414", fg="#A8A59E",
             font=dyn_font(12), anchor="w", justify="left", wraplength=cap_wrap)
         cap_lbl.pack(anchor="w", pady=(int(4 * CS * sc_pad), 0))
         state["caption_lbl"] = cap_lbl
+        _update_quality_label(quality_lbl, cap_lbl, state["quality_note"], sc)
         bar_gen = state["nav_gen"]
 
         def _on_cap_ready(new_txt, g=bar_gen, lbl_w=cap_lbl):
@@ -518,23 +654,60 @@ def open_preview(host, item, download=None):
     state["hi_url"] = full_url(item, max_w, max_h)
 
     def _try_local():
-        """主线程仅读轻量缩略图做 0ms 占位，4K 预览缓存统一交后台单次解码。"""
+        """Only a selected remote image may use its remote thumbnail as a placeholder."""
         cur = state["item"]
         try:
+            if classify_image_request(cur, state["hi_url"]) != "remote":
+                return None
             data = load_cached_thumb(cur["sid"])
             if data:
                 with Image.open(io.BytesIO(data)) as im:
+                    check_preview_pixels(im, 2_000_000)
                     return im.convert("RGB")
         except Exception:
             pass
         return None
 
-    def hi_ready(gen, hi):
+    def set_quality(note):
+        state["quality_note"] = note
+        lbl = state.get("quality_lbl")
+        if lbl is not None:
+            try:
+                if lbl.winfo_exists():
+                    _update_quality_label(lbl, state.get("caption_lbl"), note, current_win_scale())
+                    _reposition_bar()
+            except tk.TclError:
+                pass
+
+    def hi_ready(gen, hi, status):
         if state["closing"] or state["destroyed"] or gen != state["nav_gen"]:
             return
+        if status in ("fallback", "missing_local"):
+            if state["img"] is not None:
+                set_quality(t("暂用缓存或缩略图 · 高清未取得", "Using available preview · high resolution unavailable"))
+                return
+            try:
+                loading_id = state.get("loading")
+                if loading_id is not None:
+                    state["failed"] = True
+                    cv.itemconfigure(loading_id, text=(
+                        t("加载失败：本地文件不存在或无法读取\n（按 Esc 或点击关闭）",
+                          "Load failed: local file missing or unreadable\n(Press Esc or click to close)")
+                        if status == "missing_local" else
+                        t("加载失败：高清未取得，请稍后再试\n（按 Esc 或点击关闭）",
+                          "Load failed: source image unavailable. Try again later.\n(Press Esc or click to close)")))
+            except tk.TclError:
+                pass
+            return
+        if hi is None:
+            return
         try:
-            if hi is None:
-                raise ValueError(t("高清原图为空", "High-res image is empty"))
+            if status == "legacy":
+                set_quality(t("暂用缓存 · 正在取得图源图片", "Cached preview · fetching source image"))
+            else:
+                # Source/local successes already have source metadata dimensions
+                # above. Render-target dimensions are not the original image size.
+                set_quality("")
             if state["img"] is None:
                 state["img"] = hi
                 on_ready(animate_open=not state["opened"])
@@ -545,79 +718,27 @@ def open_preview(host, item, download=None):
                 draw(hi, cw / 2, img_cy, fw, fh)
         except Exception as ex:
             log(f"preview hi swap fail: {ex}")
-            if state["img"] is None and gen == state["nav_gen"]:
-                try:
-                    loading_id = state.get("loading")
-                    if loading_id is not None:
-                        state["failed"] = True
-                        cv.itemconfigure(
-                            loading_id,
-                            text=t("加载失败: {err}\n（按 Esc 或点击关闭）",
-                                   "Load failed: {err}\n(Press Esc or click to close)",
-                                   err=str(ex)[:60]))
-                except tk.TclError:
-                    pass
 
-    def _decode_hi(data):
-        with Image.open(io.BytesIO(data)) as im:
-            im.load()
-            hi = im.convert("RGB")
-        hi.thumbnail((max_w, max_h), Image.LANCZOS)
-        return hi
+    def work(gen, loading_id, cur, cancel_event):
+        def stale():
+            return (cancel_event.is_set() or state["closing"] or state["destroyed"]
+                    or gen != state["nav_gen"])
 
-    def work(gen, loading_id, cur):
+        def publish(image, status):
+            if not stale():
+                host._ui(lambda g=gen, im=image, st=status: hi_ready(g, im, st) if not stale() else None)
+
+        if stale():
+            return
         try:
             cur_url = full_url(cur, max_w, max_h)
-            hp = preview_cache_path(cur["sid"])
-            hi = None
-            if os.path.exists(hp) and os.path.getsize(hp) > 0:
-                try:
-                    with open(hp, "rb") as f:
-                        cached = f.read()
-                    if state["closing"] or gen != state["nav_gen"]:
-                        return
-                    hi = _decode_hi(cached)
-                except Exception as e:
-                    log(f"preview cache decode fail, regenerate once: {e}")
-                    hi = None
-            if hi is None:
-                data = download(cur_url, timeout=60)
-                if state["closing"] or gen != state["nav_gen"]:
-                    return
-                try:
-                    hi = _decode_hi(data)
-                except Exception:
-                    raise ValueError(t("高清原图校验失败（非合法图片）",
-                                       "Invalid high-res image data"))
-                try:
-                    with atomic_write(hp) as f:
-                        f.write(data)
-                    _gc_preview_cache()
-                except OSError as e:
-                    log(f"preview write fail {e}")
-            if state["closing"] or gen != state["nav_gen"]:
-                return
-            host._ui(lambda g=gen, im=hi: hi_ready(g, im))
+            _load_preview_image(cur, cur_url, max_w, max_h, cancel_event, download, publish)
+        except RequestCancelled:
+            return
         except Exception as ex:
-            log(f"preview hi download fail: {ex}")
-            err_msg = str(ex)[:60]
-            if state["closing"] or gen != state["nav_gen"]:
-                return
-
-            def err():
-                if state["closing"] or state["destroyed"]:
-                    return
-                if state["img"] is None and gen == state["nav_gen"]:
-                    try:
-                        state["failed"] = True
-                        cv.itemconfigure(
-                            loading_id,
-                            text=t("加载失败: {err}\n（按 Esc 或点击关闭）",
-                                   "Load failed: {err}\n(Press Esc or click to close)",
-                                   err=err_msg))
-                    except tk.TclError:
-                        pass
-            host._ui(err)
+            if not stale():
+                log(f"preview hi download fail: {ex}")
+                publish(None, "fallback")
 
     def nav_to(idx):
         items = host._lb_nav_items or []
@@ -626,10 +747,14 @@ def open_preview(host, item, download=None):
         idx = max(0, min(len(items) - 1, idx))
         if idx == state["idx"]:
             return
+        state["cancel_event"].set()
+        _PREVIEW_JOBS.cancel(preview_owner)
+        state["cancel_event"] = threading.Event()
         it = items[idx]
         state["item"] = it
         state["idx"] = idx
         state["img"] = None
+        state["quality_note"] = ""
         _base_cache["key"] = None
         state["anim"] = False
         state["failed"] = False
@@ -659,6 +784,7 @@ def open_preview(host, item, download=None):
         local = _try_local()
         if local is not None:
             state["img"] = local
+            set_quality(t("缩略预览 · 正在取得图源图片", "Thumbnail preview · fetching source image"))
             on_ready(animate_open=False)
         else:
             was_opened = state["opened"]
@@ -668,9 +794,8 @@ def open_preview(host, item, download=None):
                     lb.attributes("-alpha", 1.0)
                 except tk.TclError:
                     pass
-        threading.Thread(target=work,
-                         args=(cur_gen, new_loading, dict(state["item"])),
-                         daemon=True).start()
+        _PREVIEW_JOBS.submit(preview_owner, work, cur_gen, new_loading, dict(state["item"]),
+                             state["cancel_event"])
 
     def lb_go(d):
         if state["idx"] is None:
@@ -685,17 +810,26 @@ def open_preview(host, item, download=None):
     local = _try_local()
     if local is not None:
         state["img"] = local
+        set_quality(t("缩略预览 · 正在取得图源图片", "Thumbnail preview · fetching source image"))
         on_ready(animate_open=True)
-    threading.Thread(target=work,
-                     args=(state["nav_gen"], loading, dict(state["item"])),
-                     daemon=True).start()
+    else:
+        # A real loading state must be readable without an initial thumbnail.
+        state["opened"] = True
+        try:
+            lb.attributes("-alpha", 1.0)
+        except tk.TclError:
+            pass
+    _PREVIEW_JOBS.submit(preview_owner, work, state["nav_gen"], loading, dict(state["item"]),
+                         state["cancel_event"])
 
     def _on_lb_click(e):
         if state["anim"]:
             return
-        if state["img"] is None or state.get("failed"):
+        if state.get("failed"):
             close_lb()
             return
+        if state["img"] is None:
+            return  # waiting is not an error; Esc remains available
         if state["idx"] is None:
             close_lb()
             return

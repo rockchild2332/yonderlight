@@ -127,7 +127,7 @@ def test_reject_paths_and_links():
         junction = os.path.join(linked, "_internal")
         mk = subprocess.run(
             ["cmd", "/c", "mklink", "/J", junction, os.path.join(cand, "_internal")],
-            capture_output=True, text=True)
+            capture_output=True, text=True, encoding="oem", errors="replace")
         if mk.returncode != 0:
             check("拒绝链接目录", False, mk.stdout + mk.stderr)
         else:
@@ -222,6 +222,18 @@ def test_real_layout_overlap_and_cli():
     base = tempfile.mkdtemp(prefix="wp_rel_")
     old_project, old_dist = ic._PROJECT, ic._DIST
     old_src, old_frz = ic.vr.read_source_app_version, ic.vr.read_frozen_app_version
+    # A source-only fresh clone legitimately has no installed executable.
+    import hashlib
+
+    def root_exe_fingerprint():
+        path = os.path.join(_BASE, ic._EXE_NAME)
+        if not os.path.isfile(path):
+            return None
+        with open(path, "rb") as f:
+            return (os.path.getsize(path), os.stat(path).st_mtime_ns,
+                    hashlib.file_digest(f, "sha256").hexdigest())
+
+    before = root_exe_fingerprint()
     try:
         proj = os.path.join(base, "proj")
         cand = _mk_project_layout(proj, b"OLD", "old")
@@ -249,8 +261,8 @@ def test_real_layout_overlap_and_cli():
               _read(os.path.join(proj, "data", "settings.json")) == '{"keep":1}')
         check("CLI 不留暂存", not _stage_left(proj), str(_stage_left(proj)))
         check("CLI 不留 backup", not os.path.isdir(os.path.join(proj, "backup")))
-        check("真实仓库 EXE 未被这次 CLI 碰到",
-              os.path.isfile(os.path.join(_BASE, ic._EXE_NAME)))
+        check("真实仓库 EXE 未被这次 CLI 碰到（允许尚未安装）",
+              before == root_exe_fingerprint())
     finally:
         ic._PROJECT, ic._DIST = old_project, old_dist
         ic.vr.read_source_app_version = old_src

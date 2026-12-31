@@ -10,7 +10,7 @@ from PIL import Image
 from wp_const import CS, atomic_write
 from wp_i18n import t
 from wp_grid_helpers import (
-    ThumbPool,
+    ThumbPool, _cancel_thumb_retry, _schedule_thumb_retry, _retry_visible_thumbs,
     compute_wheel_target,
     format_grid_status,
     render_empty_state,
@@ -23,8 +23,10 @@ from wp_render import (
     CardSkin, CardView, _CARD_ENTER_N, build_card_enter_frame,
     build_card_normal,
 )
+from wp_preview_cache import classify_image_request, local_image_path
+from wp_interactive_image import check_preview_pixels, load_local_preview_rgb
 from wp_sources import (
-    _gc_thumb_cache, load_cached_thumb, make_local_thumb,
+    full_url, _gc_thumb_cache, load_cached_thumb,
     res_tag_of, src_name_of, thumb_path, thumb_url,
 )
 import wp_theme as _wp_theme
@@ -35,7 +37,6 @@ import wp_gallery as _wp_gallery
 
 _THUMB_SEQ = itertools.count(1)
 _ThumbPool = ThumbPool
-
 
 class GridController:
     """网格视口虚拟化、CardView 空闲回收池、单 Canvas 骨架屏与缩略图加载控制器。"""
@@ -57,6 +58,7 @@ class GridController:
         self._content_h = 0
         self._last_place = None
         self._virt_job = None
+        self._thumb_retry_job = None
         self._page_fresh = False
         self._card_gen = 0
         self._scroll_target = None
@@ -153,7 +155,6 @@ class GridController:
         if not self._skel_active or self._skel_cv is None:
             return
         dist = max(0, cw - shine_w)
-
         def sweep():
             cv = self._skel_cv
             if not self._skel_active or cv is None or dist <= 0:
@@ -181,7 +182,6 @@ class GridController:
 
             app.anim.to("skel_sweep", 1.4, mv, ease="linear",
                         on_done=lambda: self._skel_after(sweep))
-
         def breathe(sign):
             if not self._skel_active or self._skel_cv is None:
                 return
@@ -240,7 +240,6 @@ class GridController:
         app = self.app
         if req is None:
             req = app._snapshot_load_req()
-
         def job(r=req, m=msg):
             if r is not None and not app._load_req_ok(r):
                 return
@@ -252,6 +251,10 @@ class GridController:
             with app._data_lock:
                 app._last_items = []
                 app.items = []
+            if getattr(app, "ui_scheme", None) == "vinyl" and app._tab in ("mix", "gallery"):
+                vctrl = getattr(app, "_vinyl_ctrl", None)
+                if vctrl is not None:
+                    vctrl.show_status_view("search", m)
             self.paint_skeleton()
             app.status_var.set(m)
 
@@ -475,6 +478,10 @@ class GridController:
         except tk.TclError:
             pass
 
+    _cancel_thumb_retry = _cancel_thumb_retry
+    _schedule_thumb_retry = _schedule_thumb_retry
+    _retry_visible_thumbs = _retry_visible_thumbs
+
     def clear_card_pool(self):
         """彻底销毁回收池内全部空闲 CardView（尺寸变化或换肤时调用）。"""
         cards = self._free_cards
@@ -536,6 +543,7 @@ class GridController:
     def release_all_cards(self, destroy=False):
         """撤下网格全部卡片，同 skin 时保留空闲池，非池控件全部清理。"""
         app = self.app
+        self._cancel_thumb_retry()
         with app._data_lock:
             items_to_release = list(app._last_items) + list(app.items or [])
         for it in items_to_release:
@@ -661,9 +669,15 @@ class GridController:
             it = items[idx]
             if it.get("_card") is None:
                 self.make_card(it, idx, favs, delay=min(idx % app.cols, 5) * 0.03)
-        if app._thumb_pool.rejected:
-            self.retry_rejected_thumbs(items, i0, i1, favs)
-            app._thumb_pool.clear_rejected()
+        self.retry_rejected_thumbs(items, i0, i1, favs)
+        app._thumb_pool.clear_rejected()
+        if any((card := it.get("_card")) is not None
+               and not getattr(card, "_destroyed", False)
+               and getattr(card, "_thumb_key", None) is None
+               for it in items[i0:i1]):
+            self._schedule_thumb_retry()
+        else:
+            self._cancel_thumb_retry()
 
     def relayout(self):
         app = self.app
@@ -753,6 +767,8 @@ class GridController:
                     pass
                 icon, title, sub, acts, status = resolve_empty_state_spec(app)
                 self.empty_state(icon, title, sub, acts)
+                if scheme == "vinyl" and vctrl is not None and app._tab in ("mix", "gallery"):
+                    vctrl.show_status_view(icon, title, sub, acts)
                 self.place_grid_window()
                 try:
                     app.canvas.yview_moveto(0.0)
@@ -813,29 +829,31 @@ class GridController:
         sid = item["sid"]
         try:
             from_net = False
-            data = load_cached_thumb(sid)
-            if data is None:
-                full = str(item.get("full") or "")
-                offline_local = (bool(item.get("_offline")) and full
-                                 and not full.startswith(("http://", "https://"))
-                                 and os.path.isfile(full))
-                if sid[:1] == "l" or offline_local:
-                    data = make_local_thumb(full, sid)
-                    if data is None:
-                        raise OSError("本地图片读取失败")
-                else:
+            source = full_url(item, 1920, 1200)
+            kind = classify_image_request(item, source)
+            if kind == "local":
+                img = load_local_preview_rgb(local_image_path(item, source))
+            elif kind == "remote" or (kind == "invalid_remote" and classify_image_request({}, thumb_url(item)) == "remote"):
+                data = load_cached_thumb(sid)
+                if data is None:
                     with _PROXY_SEM:
                         try:
-                            data = http_get(thumb_url(item), timeout=30)
+                            url = thumb_url(item)
+                            if classify_image_request({}, url) != "remote":
+                                raise OSError("图源缩略地址无效")
+                            data = http_get(url, timeout=30)
                         except Exception:
                             fb = item.get("thumb_fb")
-                            if not fb:
+                            if classify_image_request({}, fb) != "remote":
                                 raise
                             data = http_get(fb, timeout=30)
                     from_net = True
-            with Image.open(io.BytesIO(data)) as _im:
-                img = _im.convert("RGB")
-            if from_net:
+                with Image.open(io.BytesIO(data)) as _im:
+                    check_preview_pixels(_im, 2_000_000)
+                    img = _im.convert("RGB")
+            else:
+                raise OSError("原图地址不可用")
+            if from_net and len(data) <= 2 * 1024 * 1024:
                 try:
                     with atomic_write(thumb_path(sid)) as f:
                         f.write(data)

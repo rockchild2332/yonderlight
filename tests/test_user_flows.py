@@ -235,7 +235,13 @@ def _click_labeled(win, text):
     for w in _walk(win):
         try:
             if str(w.cget("text")) == text:
-                w.event_generate("<Button-1>")
+                from wp_controls import RoundedButton
+                if isinstance(w, RoundedButton):
+                    x, y = w.winfo_width() // 2, w.winfo_height() // 2
+                    w.event_generate("<ButtonPress-1>", x=x, y=y)
+                    w.event_generate("<ButtonRelease-1>", x=x, y=y)
+                else:
+                    w.event_generate("<Button-1>")
                 return True
         except Exception:
             pass
@@ -697,7 +703,11 @@ def main():
         app.switch_tab("settings")
         _pump(root, 0.15)
         weight_sp = None
+        from wp_controls import MiniStepper
         for w in _walk(app.page_settings):
+            if isinstance(w, MiniStepper):
+                weight_sp = w.entry
+                break
             if isinstance(w, tk.Spinbox):
                 weight_sp = w
                 break
@@ -785,7 +795,14 @@ def main():
         _pump(root, 0.2)
         dlg = _dialog_by_title(root, "添加时段规则")
         check("UF7 时段规则弹窗已打开", dlg is not None)
-        q_entry = (_entries(dlg) or [None])[0] if dlg is not None else None
+        def _sched_keyword(win):
+            if win is None:
+                return None
+            from wp_controls import MiniStepper
+            hour_entries = {w.entry for w in _walk(win) if isinstance(w, MiniStepper)}
+            return next((w for w in _entries(win) if w not in hour_entries), None)
+        q_entry = _sched_keyword(dlg)
+        check("UF7a 定位独立主题词编辑框", q_entry is not None)
         if q_entry is not None:
             q_entry.delete(0, "end")
         app.status_var.set("就绪")
@@ -809,7 +826,7 @@ def main():
             app.sched_rule_add()
             _pump(root, 0.15)
             dlg2 = _dialog_by_title(root, "添加时段规则")
-            qe = (_entries(dlg2) or [None])[0] if dlg2 is not None else None
+            qe = _sched_keyword(dlg2)
             if qe is not None:
                 qe.delete(0, "end")
                 qe.insert(0, "森林")

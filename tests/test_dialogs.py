@@ -434,6 +434,99 @@ def test_save_compares_tested_value(app, root):
         app.save = real_save
 
 
+def test_retest_revokes_cached_verification(root):
+    """开始复测即撤销旧成功，等待/失败/切回/重开均不能绕过，成功复测方可提交。"""
+    from wp_dialogs import open_key_dialog
+    from wp_controls import SegmentedControl, RoundedButton
+
+    saved, verified = {"sources": {"x": {"key": "fake-saved-key"}}}, {"x": "fake-saved-key"}
+    sources = {k: {"prefix": k, "name": n, "needs_key": True}
+               for k, n in (("x", "Pexels"), ("n", "Unsplash"))}
+    pending, started, release = queue.Queue(), threading.Event(), threading.Event()
+    saves, result = [], {"ok": False}
+
+    def verify(p, key):
+        started.set()
+        release.wait(2.0)
+        return result["ok"], "fake-result"
+
+    def open_test():
+        w = open_key_dialog(root, "x", get_st=lambda: saved, key_verified=verified,
+                            post_ui=pending.put, commit_key=lambda p, v: saves.append((p, v)) or True,
+                            on_saved=lambda *a: None, sources=sources, verify_key=verify,
+                            key_hint_fallback="{} help")
+        _pump(root, 0.05)
+        widgets = [w]
+        selector, buttons = None, {}
+        while widgets:
+            it = widgets.pop()
+            widgets.extend(it.winfo_children())
+            if isinstance(it, SegmentedControl):
+                selector = it
+            elif isinstance(it, RoundedButton):
+                buttons[it.cget("text")] = it
+        return w, selector, buttons
+
+    def complete():
+        release.set()
+        pending.get(timeout=2.5)()
+        _pump(root, 0.05)
+
+    w = None
+    try:
+        w, selector, buttons = open_test()
+        buttons["测试连接"].invoke()
+        check("RE1 已验证值开始复测即从缓存撤销",
+              started.wait(1.5) and "x" not in verified)
+        check("RE2 复测时禁用重复测试按钮", buttons["测试连接"].cget("state") == "disabled")
+        buttons["保存"].invoke()
+        check("RE3 复测未完成时拒绝保存旧成功值并显示等待",
+              not saves and any("等待" in t for t in _status_texts(w)))
+        complete()
+        buttons["保存"].invoke()
+        check("RE4 复测失败后拒绝保存且缓存不复活",
+              not saves and "x" not in verified and w.winfo_exists())
+        selector.set_value("n", notify=True)
+        selector.set_value("x", notify=True)
+        buttons["保存"].invoke()
+        check("RE5 失败后切源回来仍不可保存",
+              not saves and w.winfo_exists())
+        w.destroy()
+        w, selector, buttons = open_test()
+        buttons["保存"].invoke()
+        check("RE6 失败后重开仍不可保存", not saves and w.winfo_exists())
+
+        # New test on a formerly verified value, switch away while pending, then
+        # return. A late success must not revive an abandoned request.
+        verified["x"] = "fake-saved-key"
+        w.destroy()
+        w, selector, buttons = open_test()
+        started.clear()
+        release.clear()
+        result["ok"] = True
+        buttons["测试连接"].invoke()
+        check("RE7 切源前旧验证已撤销", started.wait(1.5) and "x" not in verified)
+        selector.set_value("n", notify=True)
+        selector.set_value("x", notify=True)
+        complete()
+        buttons["保存"].invoke()
+        check("RE8 丢弃迟到的成功回调，不可恢复旧验证",
+              not saves and "x" not in verified and w.winfo_exists())
+
+        started.clear()
+        release.clear()
+        buttons["测试连接"].invoke()
+        check("RE9 可再发起成功复测", started.wait(1.5))
+        complete()
+        buttons["保存"].invoke()
+        check("RE10 当前值重新验证成功后方可保存",
+              saves == [("x", "fake-saved-key")] and not w.winfo_exists())
+    finally:
+        release.set()
+        if w is not None and w.winfo_exists():
+            w.destroy()
+
+
 def _src_key(app, prefix="x"):
     cfg = (app.st.get("sources") or {}).get(prefix) or {}
     if isinstance(cfg, dict):
@@ -582,7 +675,7 @@ def test_clear_saved_key(app, root):
 
 def test_preview_bad_cache(root):
     sid = "x_badcache1"
-    hp = S.preview_cache_path(sid)
+    hp = P.lightbox_cache_path({"sid": sid}, "https://example.invalid/a.jpg")
     os.makedirs(os.path.dirname(hp), exist_ok=True)
     with open(hp, "wb") as f:
         f.write(b"not-an-image-but-not-empty")
@@ -706,7 +799,7 @@ def test_preview_truncated_jpeg_cache(root):
           f"verify={verify_ok} load_failed={load_failed}")
 
     sid = "x_truncache1"
-    hp = S.preview_cache_path(sid)
+    hp = P.lightbox_cache_path({"sid": sid}, "https://example.invalid/trunc.jpg")
     os.makedirs(os.path.dirname(hp), exist_ok=True)
     with open(hp, "wb") as f:
         f.write(broken)
@@ -752,7 +845,11 @@ def test_preview_truncated_jpeg_cache(root):
 
     def _recovered():
         _drain_ui()
-        return len(downloads) >= 1
+        try:
+            with open(hp, "rb") as f:
+                return len(downloads) >= 1 and f.read() == full
+        except OSError:
+            return False
 
     _wait(root, _recovered, 3.0)
     repaired = False
@@ -1144,6 +1241,81 @@ def test_rotation_theme_and_status(root):
         _close_toplevels(root)
 
 
+def test_sched_rule_controls(root):
+    """真实 MiniStepper 与圆角字段；临时编辑、跨午夜、边界、保存失败、Esc 键。"""
+    from wp_controls import MiniStepper, RoundedButton
+    from wp_dialogs import open_sched_rule_dialog
+    calls, succeeds = [], {"ok": False}
+
+    def add_rule(a, b, q):
+        calls.append((a, b, q))
+        return succeeds["ok"]
+
+    win = open_sched_rule_dialog(root, add_rule)
+    try:
+        _pump(root, 0.05)
+        nodes = list(_walk(win))
+        steps = [n for n in nodes if isinstance(n, MiniStepper)]
+        actions = {n.cget("text"): n for n in nodes if isinstance(n, RoundedButton)}
+        check("SR1 两端使用 MiniStepper 和统一操作按钮",
+              len(steps) == 2 and set(actions) == {"保存", "取消"})
+        start, end = sorted(steps, key=lambda w: int(w.grid_info()["row"]))
+        check("SR2 默认开始21结束24（次日）", (start.get(), end.get()) == (21, 24))
+        keyword = next(n for n in nodes if isinstance(n, tk.Entry)
+                       and n is not start.entry and n is not end.entry)
+        keyword.delete(0, "end")
+        keyword.insert(0, "  星河  ")
+        start.entry.delete(0, "end")
+        start.entry.insert(0, "21")
+        end.entry.focus_force()
+        end.entry.delete(0, "end")
+        end.entry.insert(0, "2")
+        # invoke() directly while the end editor still has focus; its IntVar may
+        # not be committed yet. Saving must read the actual text.
+        actions["保存"].invoke()
+        _pump(root, 0.05)
+        check("SR3 未失焦的编辑参与跨午夜保存，失败保持窗开",
+              calls[-1:] == [(21, 2, "星河")] and win.winfo_exists())
+        start.entry.delete(0, "end")
+        start.entry.insert(0, "-1")
+        end.entry.delete(0, "end")
+        end.entry.insert(0, "99")
+        before_invalid = len(calls)
+        # A real click can move focus before save. Strict schedule input must
+        # preserve the typed invalid values and reject rather than clamp.
+        end._on_focus_out()
+        actions["保存"].invoke()
+        check("SR4 越界小时不提交且明确提示时间范围",
+              len(calls) == before_invalid and win.winfo_exists()
+              and any("开始须在 0–23" in x for x in _status_texts(win)))
+        before_invalid=len(calls)
+        start.entry.delete(0,"end")
+        start.entry.insert(0,"abc")
+        actions["保存"].invoke()
+        check("SR7 非数字时段不提交旧值且提示输入", len(calls)==before_invalid and win.winfo_exists()
+              and any("请输入整数小时" in x for x in _status_texts(win)))
+        start.set(23)
+        end.set(0)
+        succeeds["ok"] = True
+        start.entry.focus_force()
+        start.entry.event_generate("<Return>")
+        _pump(root, 0.05)
+        check("SR5 数字编辑器 Enter 保存、起23终0保持合法范围",
+              calls[-1:] == [(23, 0, "星河")] and not win.winfo_exists())
+
+        win = open_sched_rule_dialog(root, add_rule)
+        _pump(root, 0.05)
+        editor = next(n for n in _walk(win) if isinstance(n, MiniStepper)).entry
+        editor.focus_force()
+        before = len(calls)
+        editor.event_generate("<Escape>")
+        _pump(root, 0.05)
+        check("SR6 数字编辑器 Esc 关闭且不提交", not win.winfo_exists() and len(calls) == before)
+    finally:
+        if win.winfo_exists():
+            win.destroy()
+
+
 def test_spin_row_arrow_saves(root):
     import types as _types
     from wp_widgets import BrassScaleSlider
@@ -1262,7 +1434,7 @@ def test_preview_fav_label_and_fail_close(root):
             fn()
 
     sid = "x_favstate1"
-    hp = S.preview_cache_path(sid)
+    hp = P.lightbox_cache_path({"sid": sid}, "https://example.invalid/fav.jpg")
     os.makedirs(os.path.dirname(hp), exist_ok=True)
     with open(hp, "wb") as f:
         f.write(_jpeg_bytes((30, 90, 40)))
@@ -1291,7 +1463,7 @@ def test_preview_fav_label_and_fail_close(root):
     _pump(root, 0.1)
 
     sid2 = "x_nolabel1"
-    hp2 = S.preview_cache_path(sid2)
+    hp2 = P.lightbox_cache_path({"sid": sid2}, "https://example.invalid/nolabel.jpg")
     os.makedirs(os.path.dirname(hp2), exist_ok=True)
     with open(hp2, "wb") as f:
         f.write(_jpeg_bytes((80, 20, 20)))
@@ -1324,7 +1496,7 @@ def test_preview_fav_label_and_fail_close(root):
     _pump(root, 0.1)
 
     sid3 = "x_failclose1"
-    hp3 = S.preview_cache_path(sid3)
+    hp3 = P.lightbox_cache_path({"sid": sid3}, "https://example.invalid/fail.jpg")
     if os.path.exists(hp3):
         os.remove(hp3)
     item3 = {"sid": sid3, "label": "fail", "author": "",
@@ -1382,38 +1554,35 @@ def test_preview_handle_release_and_nav_snapshot(root):
                 break
             fn()
 
-    real_thread = P.threading.Thread
     captured = []
+    real_submit = P._PREVIEW_JOBS.submit
 
-    class _DeferredThread(real_thread):
-        """拦截 work 线程启动：记录传入参数并允许测试按需放行，精确模拟慢启动旧线程。"""
-        def __init__(self, *a, **k):
-            super().__init__(*a, **k)
-            self._cap_args = k.get("args", ())
-            captured.append(self)
-
-        def start(self):
-            # 暂不启动，由测试显式调用 _real_start()
-            pass
-
-        def _real_start(self):
-            super().start()
+    def defer_submit(owner, fn, *args):
+        captured.append((fn, args))
 
     # ---- ① 本地预览缓存读取后立即释放文件句柄 ----
     sid_h = "x_handle_rel1"
-    hp_h = S.preview_cache_path(sid_h)
+    hp_h = P.lightbox_cache_path({"sid": sid_h}, "https://example.invalid/handle.jpg")
     os.makedirs(os.path.dirname(hp_h), exist_ok=True)
     with open(hp_h, "wb") as f:
         f.write(_jpeg_bytes((40, 120, 60)))
 
-    P.threading.Thread = _DeferredThread
+    P._PREVIEW_JOBS.submit = defer_submit
     try:
         item_h = {"sid": sid_h, "label": "handle", "author": "",
                   "full": "https://example.invalid/handle.jpg"}
         host_h = _make_preview_host(root, _ui, last_items=[item_h])
-        P.open_preview(host_h, item_h, download=lambda *a, **k: _jpeg_bytes())
+        def no_network(*a, **k):
+            raise AssertionError("existing exact cache must not fetch")
+        P.open_preview(host_h, item_h, download=no_network)
         _pump(root, 0.1)
-        # 光箱仍打开且 _try_local 已读入本地缓存，Windows 下应可立即删除缓存文件
+        # Execute the captured exact-cache request before removing the cached file.
+        # This verifies the worker actually reads/decodes it and releases its file handle.
+        assert len(captured) == 1
+        fn_h, args_h = captured[0]
+        fn_h(*args_h)
+        _drain_ui()
+        _pump(root, 0.05)
         rm_err = None
         try:
             os.remove(hp_h)
@@ -1423,7 +1592,7 @@ def test_preview_handle_release_and_nav_snapshot(root):
               rm_err is None and not os.path.exists(hp_h),
               f"err={rm_err} exists={os.path.exists(hp_h)}")
     finally:
-        P.threading.Thread = real_thread
+        P._PREVIEW_JOBS.submit = real_submit
         _close_toplevels(root)
         setattr(root, "_lb_open", False)
         _pump(root, 0.05)
@@ -1432,8 +1601,8 @@ def test_preview_handle_release_and_nav_snapshot(root):
     captured.clear()
     sid_a = "x_nav_snap_a"
     sid_b = "x_nav_snap_b"
-    for s_id in (sid_a, sid_b):
-        p_c = S.preview_cache_path(s_id)
+    for s_id, url in ((sid_a, "https://example.invalid/snap_a.jpg"), (sid_b, "https://example.invalid/snap_b.jpg")):
+        p_c = P.lightbox_cache_path({"sid": s_id}, url)
         if os.path.exists(p_c):
             try:
                 os.remove(p_c)
@@ -1454,44 +1623,46 @@ def test_preview_handle_release_and_nav_snapshot(root):
             return _jpeg_bytes((180, 30, 30))
         return _jpeg_bytes((30, 30, 180))
 
-    P.threading.Thread = _DeferredThread
+    P._PREVIEW_JOBS.submit = defer_submit
     try:
         host_n = _make_preview_host(root, _ui, last_items=[item_a, item_b])
         P.open_preview(host_n, item_a, download=_dl_snap)
         _pump(root, 0.08)
         lb = _find_preview(root)
-        check("PR2 首张打开已创建旧图后台线程",
+        check("PR2 首张打开已投递旧图后台任务",
               lb is not None and len(captured) == 1,
               f"lb={lb} n={len(captured)}")
         # 在旧线程尚未启动前立刻翻到下一张（模拟快速翻图竞态）
         if lb is not None:
             lb.event_generate("<Right>")
         _pump(root, 0.1)
-        check("PR3 翻图后创建新图后台线程",
+        check("PR3 翻图后投递新图后台任务",
               len(captured) == 2, f"n={len(captured)}")
         if len(captured) == 2:
             t1, t2 = captured[0], captured[1]
-            cur1 = t1._cap_args[2] if len(t1._cap_args) >= 3 else None
-            cur2 = t2._cap_args[2] if len(t2._cap_args) >= 3 else None
-            check("PR4 旧新线程各持独立 item 快照",
+            cur1 = t1[1][2] if len(t1[1]) >= 3 else None
+            cur2 = t2[1][2] if len(t2[1]) >= 3 else None
+            check("PR4 旧新任务各持独立 item 快照",
                   isinstance(cur1, dict) and isinstance(cur2, dict)
                   and cur1.get("sid") == sid_a and cur2.get("sid") == sid_b
                   and cur1 is not item_a and cur2 is not item_b,
                   f"cur1={cur1} cur2={cur2}")
             # 放行慢启动的旧线程，再放行新线程
-            t1._real_start()
-            t1.join(3.0)
-            t2._real_start()
-            t2.join(3.0)
+            old_worker = threading.Thread(target=t1[0], args=t1[1])
+            new_worker = threading.Thread(target=t2[0], args=t2[1])
+            old_worker.start()
+            old_worker.join(3.0)
+            new_worker.start()
+            new_worker.join(3.0)
             _drain_ui()
             _pump(root, 0.15)
             _drain_ui()
-            check("PR5 慢启动旧线程仍下载旧图，不串到新图重复下载",
-                  downloads.count("https://example.invalid/snap_a.jpg") == 1
+            check("PR5 慢启动旧任务被跳过，只下载当前新图",
+                  downloads.count("https://example.invalid/snap_a.jpg") == 0
                   and downloads.count("https://example.invalid/snap_b.jpg") == 1,
                   downloads)
     finally:
-        P.threading.Thread = real_thread
+        P._PREVIEW_JOBS.submit = real_submit
         _close_toplevels(root)
         setattr(root, "_lb_open", False)
         _pump(root, 0.05)
@@ -1550,21 +1721,25 @@ def test_widget_visual_and_dialog_guards(app, root):
               w1 > w0 and mib._frames[0].width() == w1,
               f"w0={w0} w1={w1} frame_w={mib._frames[0].width()}")
 
-        # ③ paint_mode_buttons 选中按钮经 <Enter> + <Leave> 后仍保持 C_BLUE_DK
+        # ③ paint_mode_buttons 选中按钮经 <Enter> + <Leave> 后仍使用选中态主题色
         sv = tk.StringVar(value="")
         _sec, _st_lbl, btns = RV.build_mode_section(
             holder, {"rotation_mode": "favorites"}, lambda k: None, sv)
         RV.paint_mode_buttons(btns, "favorites")
         fav_btn = btns["favorites"]
-        fav_btn.event_generate("<Enter>")
-        _pump(root, 0.05)
-        bg_in = fav_btn.cget("bg")
-        fav_btn.event_generate("<Leave>")
-        _pump(root, 0.05)
+        # This suite deliberately withdraws root. Synthetic Enter/Leave events
+        # on an unmapped widget intermittently never dispatch. Check bindings
+        # exist and exercise their actual rendering path, as UI1–UI2 do.
+        bound = bool(fav_btn.bind("<Enter>") and fav_btn.bind("<Leave>"))
+        fav_btn._tint(True)
+        bg_in, fg_in = fav_btn.cget("bg"), fav_btn.cget("fg")
+        fav_btn._tint(False)
         bg_out = fav_btn.cget("bg")
-        check("UI6 模式选中按钮经 Enter/Leave 后保持 C_BLUE_DK",
-              bg_in == TH.C_BLUE_DK and bg_out == TH.C_BLUE_DK,
-              f"in={bg_in} out={bg_out} expected={TH.C_BLUE_DK}")
+        pal = TH.current_palette()
+        check("UI6 选中模式悬停高亮、移出恢复且文字保持对比度",
+              bound and bg_in == pal.accent_hl and bg_out == pal.accent
+              and fg_in == fav_btn.cget("fg") == pal.accent_text,
+              f"bound={bound} hover={bg_in} rest={bg_out} text={fg_in}")
     finally:
         U.ANIM = old_anim
         try:
@@ -1683,29 +1858,37 @@ def test_widget_visual_and_dialog_guards(app, root):
 
     S.verify_key = _switch_verify
     try:
-        from tkinter import ttk
+        from wp_controls import RoundedButton, SegmentedControl
         app._open_key_dialog("x")
         _pump(root, 0.05)
         kwin = _find_dialog(root)
         ent = _entry_of(kwin)
-        combo = None
-        stack = [kwin]
+        stack, selectors, actions = [kwin], [], {}
         while stack:
             w = stack.pop()
-            if isinstance(w, ttk.Combobox):
-                combo = w
-                break
+            if isinstance(w, SegmentedControl):
+                selectors.append(w)
+            if isinstance(w, RoundedButton):
+                actions[str(w.cget("text"))] = w
             stack.extend(w.winfo_children())
+        check("UI14 控件统一且密钥初始隐藏", len(selectors) == 1 and bool(ent.cget("show"))
+              and all(label in actions for label in ("显示", "测试连接", "取消", "保存")))
+        selector = selectors[0]
+        actions["显示"].invoke()
+        check("UI14 显示只作用于当前图源", ent.cget("show") == "")
         ent.delete(0, "end")
         ent.insert(0, "slow-old-key")
         _click_named(kwin, "测试连接")
         check("UI14a 换源测试：旧源测试线程已启动", old_started.wait(1.5))
-        if combo is not None and len(combo["values"]) >= 2:
-            cur_val = combo.get()
-            other_val = next(v for v in combo["values"] if v != cur_val)
-            combo.set(other_val)
-            combo.event_generate("<<ComboboxSelected>>")
+        if selectors:
+            # Exercise the actual widget binding, not just direct mutation of dialog state.
+            current = selector.get_value()
+            # A right-arrow moves off the first segment even when the host root is withdrawn.
+            selector.focus_force()
+            selector.event_generate("<Right>")
             _pump(root, 0.05)
+            check("UI14 切换图源恢复遮蔽且分段已切换", bool(ent.cget("show"))
+                  and selector.get_value() != current)
             ent.delete(0, "end")
             ent.insert(0, "fast-new-key")
             _click_named(kwin, "测试连接")
@@ -1741,11 +1924,13 @@ def main():
         test_dialog_save_failure_keeps_open(app, root)
         test_async_done_guards(app, root)
         test_save_compares_tested_value(app, root)
+        test_retest_revokes_cached_verification(root)
         test_clear_saved_key(app, root)
         test_preview_bad_cache(root)
         test_preview_truncated_jpeg_cache(root)
         test_theme_rebuild_keeps_dialogs(app, root)
         test_rotation_theme_and_status(root)
+        test_sched_rule_controls(root)
         test_spin_row_arrow_saves(root)
         test_hidden_dialog_scroll_and_restore(root)
         test_preview_fav_label_and_fail_close(root)

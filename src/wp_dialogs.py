@@ -1,16 +1,19 @@
 # -*- coding: utf-8 -*-
 """统一模态对话框模块：全源体检、API KEY、壁纸历史、时段规则、标签与隐藏列表弹窗。"""
+from wp_i18n import t as _trui
 import threading
 import time
 import tkinter as tk
-from tkinter import messagebox, ttk
+from tkinter import messagebox
 
 import wp_const as _wp_const
 from wp_const import APP_DISPLAY, CS
 import wp_theme as _wp_theme
 import wp_util as _wp_util
+from wp_controls import RoundedButton, SegmentedControl, MiniStepper, ctrl_height
 from wp_widgets import (
-    FlatButton, SlimScrollbar, _close_existing_dialog, _register_dialog,
+    _canvas_round_rect,
+    SlimScrollbar, _close_existing_dialog, _register_dialog,
 )
 
 
@@ -31,6 +34,44 @@ def _wscale():
 
 def _pal():
     return _wp_theme.current_palette()
+
+
+def _dialog_button(parent, label, command, variant="secondary"):
+    """Theme-aware shared dialog action; preserve keyboard activation."""
+    pal = _pal()
+    return RoundedButton(parent, text=label, command=command, variant=variant,
+                         bg=pal.card_bg, takefocus=True)
+
+
+def _dialog_entry(parent, *, variable=None, show="", height=None):
+    """Float a native editable Entry inside a palette-aware rounded outline."""
+    pal, sc = _pal(), CS * _wscale()
+    field = tk.Canvas(parent, width=int(230 * sc),
+                      height=ctrl_height(_wscale()) + 2 if height is None else height,
+                      bg=pal.card_bg, bd=0, highlightthickness=0)
+    ent = tk.Entry(field, textvariable=variable, show=show, font=_df(13),
+                   bg=pal.side_bg, fg=pal.ink, insertbackground=pal.ink,
+                   relief="flat", bd=0, highlightthickness=0,
+                   selectbackground=pal.brass, selectforeground=pal.accent_text)
+    slot = field.create_window(0, 0, window=ent, anchor="w")
+
+    def _draw_entry(_event=None):
+        w, h, r = field.winfo_width(), field.winfo_height(), max(2, int(8 * sc))
+        if min(w, h) < 4:
+            return
+        field.delete("surface")
+        border = pal.brass if ent.focus_get() == ent else pal.hairline
+        _canvas_round_rect(field, 0, 0, w-1, h-1, r, border, ("surface",))
+        _canvas_round_rect(field, 1, 1, w-2, h-2, r-1, pal.side_bg, ("surface",))
+        field.tag_lower("surface")
+        field.coords(slot, r+2, h/2)
+        field.itemconfigure(slot, width=max(1, w-2*r-4))
+
+    field.bind("<Configure>", _draw_entry)
+    field.bind("<Button-1>", lambda _e: ent.focus_set())
+    for ev in ("<FocusIn>", "<FocusOut>"):
+        ent.bind(ev, _draw_entry, add="+")
+    return field, ent
 
 
 def _alive(widget):
@@ -74,10 +115,39 @@ def _monitor_work_area_at(px, py):
     return None
 
 
+def _style_native_caption(win, pal):
+    """Tint native chrome where supported; keep system move/resize/close behavior."""
+    if not _wp_const.IS_WIN:
+        return
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+        hwnd = _wp_util._toplevel_hwnd(win)
+        if not hwnd:
+            return
+        fn = ctypes.windll.dwmapi.DwmSetWindowAttribute
+        fn.argtypes = [wt.HWND, wt.DWORD, ctypes.c_void_p, wt.DWORD]
+        fn.restype = ctypes.c_long
+
+        def attr(index, value):
+            data = wt.DWORD(value)
+            return fn(hwnd, index, ctypes.byref(data), ctypes.sizeof(data))
+
+        if attr(20, int(pal.is_dark)) != 0:
+            attr(19, int(pal.is_dark))
+        for index, color in ((35, pal.card_bg), (36, pal.ink)):
+            r, g, b = win.winfo_rgb(color)
+            attr(index, (r >> 8) | ((g >> 8) << 8) | ((b >> 8) << 16))
+        _wp_util._set_window_icon(hwnd, _wp_const.ICO_FILE)
+    except (AttributeError, OSError, ValueError, tk.TclError):
+        pass
+
+
 def _center_dialog(root, win, min_w=0, min_h=0):
     """将弹窗居中定位于父窗口，支持多屏负坐标并钳制右/下边界防飞出屏幕锁死。"""
     try:
         win.update_idletasks()
+        _style_native_caption(win, _pal())
         ww = max(int(win.winfo_width() or 0), int(win.winfo_reqwidth() or 0))
         wh = max(int(win.winfo_height() or 0), int(win.winfo_reqheight() or 0))
         sx, sy, sw, sh = _wp_util._work_area()
@@ -138,7 +208,7 @@ def show_diag_dialog(root, rows):
     _close_existing_dialog(root, "diag")
     win = tk.Toplevel(root)
     _register_dialog(root, "diag", win)
-    win.title("全源体检结果")
+    win.title(_trui("全源体检结果", 'Source check results'))
     win.configure(bg=pal.card_bg)
     win.transient(root)
     win.resizable(True, True)
@@ -147,7 +217,7 @@ def show_diag_dialog(root, rows):
 
     head = tk.Frame(win, bg=pal.card_bg)
     head.pack(fill="x", padx=pad, pady=(pad, int(8 * sc)))
-    tk.Label(head, text=f"{APP_DISPLAY} · 全源体检", bg=pal.card_bg, fg=pal.ink,
+    tk.Label(head, text=_trui(f"{APP_DISPLAY} · 全源体检", f'{APP_DISPLAY} · Source check'), bg=pal.card_bg, fg=pal.ink,
              font=_df(16, bold=True)).pack(side="left")
     tk.Label(head, text=time.strftime("%H:%M:%S"), bg=pal.card_bg, fg=pal.muted,
              font=ui).pack(side="right")
@@ -172,26 +242,24 @@ def show_diag_dialog(root, rows):
     foot = tk.Frame(win, bg=pal.card_bg)
     foot.pack(fill="x", padx=pad, pady=(int(4 * sc), pad))
     summary = sum(1 for _, okz, _ in rows if okz)
-    tk.Label(foot, text=f"{summary}/{len(rows)} 项通过", bg=pal.card_bg, fg=pal.muted,
+    tk.Label(foot, text=_trui(f"{summary}/{len(rows)} 项通过", f'{summary}/{len(rows)} passed'), bg=pal.card_bg, fg=pal.muted,
              font=ui).pack(side="left")
 
     def _copy():
         try:
-            txt = f"{APP_DISPLAY} 全源体检 @ {time.strftime('%H:%M')}\n" + "\n".join(copy_text)
+            txt = _trui(f"{APP_DISPLAY} 全源体检 @ {time.strftime('%H:%M')}\n", f"{APP_DISPLAY} Source check @ {time.strftime('%H:%M')}\n") + "\n".join(copy_text)
             win.clipboard_clear()
             win.clipboard_append(txt)
-            cb_btn.configure(text="✓ 已复制")
+            cb_btn.configure(text=_trui("✓ 已复制", '✓ Copied'))
         except tk.TclError:
             pass
 
     def _close(_e=None):
         return _close_modal(win, release_grab=False)
 
-    cb_btn = FlatButton(foot, text="复制结果", command=_copy, bg=pal.elevated, fg=pal.ink,
-                        hover_bg=pal.border_hl, hover_fg=pal.ink, font=ui, padx=14, pady=5)
+    cb_btn = _dialog_button(foot, _trui("复制结果", "Copy results"), _copy)
     cb_btn.pack(side="right")
-    FlatButton(foot, text="关闭", command=_close, bg=pal.elevated, fg=pal.ink,
-               hover_bg=pal.border_hl, hover_fg=pal.ink, font=ui, padx=14, pady=5).pack(
+    _dialog_button(foot, _trui("关闭", "Close"), _close, "ghost").pack(
         side="right", padx=(0, int(8 * sc)))
     win.bind("<Escape>", _close)
     win.protocol("WM_DELETE_WINDOW", _close)
@@ -214,54 +282,45 @@ def open_key_dialog(root, prefix=None, *, get_st, key_verified,
     _close_existing_dialog(root, "api_key")
     win = tk.Toplevel(root)
     _register_dialog(root, "api_key", win)
-    win.title("配置图源 API KEY")
+    win.title(_trui("配置图源 API KEY", 'Source API keys'))
     win.configure(bg=pal.card_bg)
     win.transient(root)
     win.resizable(True, True)
     sc = CS * _wscale()
-    pad, ui, ui_b = int(20 * sc), _df(13), _df(16, bold=True)
-    state = {"prefix": prefix or key_srcs[0]["prefix"],
+    pad, ui = int(20 * sc), _df(13)
+    options = [(item["prefix"], item["name"]) for item in key_srcs]
+    keys = [key for key, _ in options]
+    state = {"prefix": prefix if prefix in keys else keys[0],
              "verified": False, "busy": False,
              "req_id": 0, "tested_value": None}
 
     head = tk.Frame(win, bg=pal.card_bg)
     head.pack(fill="x", padx=pad, pady=(pad, int(10 * sc)))
-    tk.Label(head, text="配置图源 API KEY", bg=pal.card_bg, fg=pal.ink,
-             font=ui_b).pack(side="left")
-    tk.Label(head, text="测试连接通过后才能保存", bg=pal.card_bg, fg=pal.muted,
-             font=ui).pack(side="right")
+    tk.Label(head, text=_trui("配置图源 API KEY", 'Source API keys'), bg=pal.card_bg, fg=pal.ink,
+             font=_df(16, bold=True)).pack(anchor="w")
+    tk.Label(head, text=_trui("测试连接通过后才能保存", 'Test connection before saving'), bg=pal.card_bg, fg=pal.muted,
+             font=_df(12)).pack(anchor="w", pady=(int(3 * sc), 0))
 
     body = tk.Frame(win, bg=pal.card_bg)
     body.pack(fill="both", expand=True, padx=pad)
 
-    tk.Label(body, text="图源", bg=pal.card_bg, fg=pal.muted,
+    tk.Label(body, text=_trui("图源", 'Source'), bg=pal.card_bg, fg=pal.muted,
              font=ui).pack(anchor="w", pady=(0, int(4 * sc)))
-    names = [s["name"] for s in key_srcs]
-    pref = [k for k in names
-            if k == next((x["name"] for x in key_srcs
-                          if x["prefix"] == state["prefix"]), None)]
-    sel_name = tk.StringVar(value=pref[0] if pref else names[0])
-
-    def _on_pick(_e=None):
-        nm = sel_name.get()
-        for s in key_srcs:
-            if s["name"] == nm:
-                state["prefix"] = s["prefix"]
-                break
+    def _on_pick(key):
+        state["prefix"] = key
         state["req_id"] += 1
         state["busy"] = False
         try:
-            test_btn.configure(text="测试连接", state="normal")
+            test_btn.configure(text=_trui("测试连接", 'Test connection'), state="normal")
         except tk.TclError:
             pass
         _load_current()
 
-    _combo = ttk.Combobox(body, textvariable=sel_name, values=names,
-                          state="readonly", font=ui)
-    _combo.pack(fill="x", ipady=int(2 * sc))
-    _combo.bind("<<ComboboxSelected>>", _on_pick)
+    selector = SegmentedControl(body, options, value=state["prefix"], on_change=_on_pick,
+                                bg=pal.card_bg, takefocus=True)
+    selector.pack(anchor="w")
 
-    hint_lbl = tk.Label(body, text="", bg=pal.card_bg, fg=pal.muted, font=ui,
+    hint_lbl = tk.Label(body, text="", bg=pal.card_bg, fg=pal.muted, font=_df(12),
                         justify="left", anchor="w", wraplength=int(460 * sc))
     hint_lbl.pack(fill="x", pady=(int(4 * sc), int(12 * sc)))
 
@@ -269,29 +328,20 @@ def open_key_dialog(root, prefix=None, *, get_st, key_verified,
              font=ui).pack(anchor="w", pady=(0, int(4 * sc)))
     key_row = tk.Frame(body, bg=pal.card_bg)
     key_row.pack(fill="x")
-    ent = tk.Entry(key_row, show="*", font=ui,
-                   bg=pal.side_bg, fg=pal.ink, insertbackground=pal.ink,
-                   relief="flat", highlightthickness=1,
-                   highlightbackground=pal.hairline, highlightcolor=pal.brass)
-    ent.pack(side="left", fill="x", expand=True, ipady=int(5 * sc))
-    eye = FlatButton(key_row, text="显示", command=lambda: None,
-                     bg=pal.elevated, fg=pal.muted, hover_bg=pal.border_hl,
-                     hover_fg=pal.ink, font=ui, padx=10, pady=6)
-    eye._command = lambda: _toggle_eye()
-    eye.pack(side="left", padx=(int(8 * sc), 0))
+    eye = _dialog_button(key_row, _trui("显示", "Show"), lambda: _toggle_eye())
+    eye.pack(side="right", padx=(int(8 * sc), 0))
+    field, ent = _dialog_entry(key_row, show="*", height=eye.winfo_reqheight())
+    field.pack(side="left", fill="x", expand=True)
 
     def _toggle_eye():
         cur = ent.cget("show")
         ent.configure(show="" if cur else "*")
-        eye.configure(text="隐藏" if cur else "显示")
+        eye.configure(text=_trui("隐藏", 'Hide') if cur else _trui("显示", 'Show'))
 
-    test_btn = FlatButton(body, text="测试连接", command=lambda: None,
-                          bg=pal.elevated, fg=pal.ink,
-                          hover_bg=pal.border_hl, hover_fg=pal.ink,
-                          font=ui, padx=12, pady=6)
+    test_btn = _dialog_button(body, _trui("测试连接", 'Test connection'), lambda: _on_test())
     test_btn.pack(anchor="e", pady=(int(10 * sc), 0))
 
-    st_lbl = tk.Label(body, text="", bg=pal.card_bg, fg=pal.muted, font=ui,
+    st_lbl = tk.Label(body, text="", bg=pal.card_bg, fg=pal.muted, font=_df(12),
                       justify="left", anchor="w", wraplength=int(460 * sc))
     st_lbl.pack(fill="x", pady=(int(8 * sc), 0))
 
@@ -310,17 +360,21 @@ def open_key_dialog(root, prefix=None, *, get_st, key_verified,
         p = state["prefix"]
         cfg = (get_st().get("sources") or {}).get(p) or {}
         cur = cfg.get("key", "") if isinstance(cfg, dict) else str(cfg)
+        ent.configure(show="*")
+        eye.configure(text=_trui("显示", "Show"))
         ent.delete(0, "end")
         ent.insert(0, str(cur or ""))
         for s in key_srcs:
             if s["prefix"] == p:
-                hint_lbl.configure(text=s.get("key_hint")
-                                   or key_hint_fallback.format(s["name"]))
+                # Registered legacy hints may be Chinese-only; keep the English dialog monolingual.
+                fallback = key_hint_fallback.format(s["name"])
+                hint_lbl.configure(text=_trui(s.get("key_hint") or fallback,
+                                              s.get("key_hint_en") or fallback))
                 break
         state["verified"] = bool(cur) and key_verified.get(p) == cur
         state["tested_value"] = str(cur) if state["verified"] else None
-        _set_status("已保存的 KEY（可直接修改后重新测试）" if cur
-                    else "还没有填 KEY，请粘贴你注册得到的密钥",
+        _set_status(_trui("已保存的 KEY（可直接修改后重新测试）", 'Saved key. Edit and retest if needed.') if cur
+                    else _trui("还没有填 KEY，请粘贴你注册得到的密钥", 'Paste your API key'),
                     pal.muted if cur else pal.warn)
 
     def _on_test():
@@ -328,19 +382,25 @@ def open_key_dialog(root, prefix=None, *, get_st, key_verified,
             return
         p, v = state["prefix"], ent.get().strip()
         if not v:
-            _set_status("还没填 KEY", pal.warn)
+            _set_status(_trui("还没填 KEY", 'Enter a key'), pal.warn)
             return
         state["req_id"] += 1
         req_id = state["req_id"]
         state["busy"] = True
-        test_btn.configure(text="测试中…")
-        _set_status("正在连接…", pal.muted)
+        # A pending re-test must not inherit an earlier success for this value.
+        state["verified"] = False
+        state["tested_value"] = None
+        if key_verified.get(p) == v:
+            key_verified.pop(p, None)
+        test_btn.configure(text=_trui("测试中…", 'Testing…'), state="disabled")
+        _set_status(_trui("正在连接…", 'Connecting…'), pal.muted)
 
         def _work():
             try:
                 ok, msg = verify_key(p, v)
-            except Exception as e:
-                ok, msg = False, str(e)[:80] or "测试失败"
+                msg = str(msg or "").replace(v, "***")[:180]
+            except Exception:
+                ok, msg = False, _trui("连接测试失败，请重试", "Connection test failed. Try again.")
             post_ui(lambda: _done(ok, msg, v, req_id))
 
         def _done(ok, msg, val, req_id):
@@ -350,11 +410,13 @@ def open_key_dialog(root, prefix=None, *, get_st, key_verified,
             try:
                 if not win.winfo_exists():
                     return
-                test_btn.configure(text="测试连接")
+                test_btn.configure(text=_trui("测试连接", 'Test connection'), state="normal")
             except tk.TclError:
                 return
             if state["prefix"] != p:
                 return
+            if not ok and key_verified.get(p) == val:
+                key_verified.pop(p, None)
             try:
                 current = ent.get().strip()
             except tk.TclError:
@@ -362,7 +424,7 @@ def open_key_dialog(root, prefix=None, *, get_st, key_verified,
             if current != val:
                 state["verified"] = False
                 state["tested_value"] = None
-                _set_status("KEY 已改动，请重新测试", pal.warn)
+                _set_status(_trui("KEY 已改动，请重新测试", 'Key changed. Test again.'), pal.warn)
                 return
             state["verified"] = bool(ok)
             state["tested_value"] = val if ok else None
@@ -373,7 +435,7 @@ def open_key_dialog(root, prefix=None, *, get_st, key_verified,
                 return
             if ok:
                 key_verified[p] = val
-                _set_status("✓ " + msg + "，现在可以保存", pal.ok)
+                _set_status("✓ " + msg + _trui("，现在可以保存", '; ready to save'), pal.ok)
             else:
                 _set_status("✗ " + msg, pal.warn)
 
@@ -391,33 +453,35 @@ def open_key_dialog(root, prefix=None, *, get_st, key_verified,
         sname = next(s["name"] for s in key_srcs if s["prefix"] == p)
         if not v:
             if not _saved_key(p):
-                _set_status("还没填 KEY，无法保存", pal.warn)
+                _set_status(_trui("还没填 KEY，无法保存", 'Enter a key before saving'), pal.warn)
                 return
             if not messagebox.askyesno(
-                    "移除 API KEY",
-                    f"确定移除 {sname} 已保存的 KEY 并停用该源？",
+                    _trui("移除 API KEY", 'Remove API key'),
+                    _trui(f"确定移除 {sname} 已保存的 KEY 并停用该源？", f'Remove the saved {sname} key and disable this source?'),
                     parent=win):
                 return
             if not commit_key(p, ""):
-                _set_status("保存失败，请检查磁盘/权限后重试", pal.warn)
+                _set_status(_trui("保存失败，请检查磁盘/权限后重试", 'Save failed. Check disk and permissions.'), pal.warn)
                 return
             key_verified.pop(p, None)
             on_saved(sname, True)
             _on_close()
             return
+        if state["busy"]:
+            _set_status(_trui("测试连接进行中，请等待结果", 'Connection test in progress. Please wait.'), pal.muted)
+            return
         if state.get("tested_value") is None or v != state["tested_value"]:
             state["verified"] = False
         if not state["verified"]:
-            _set_status("请先点「测试连接」，验证通过后才能保存", pal.warn)
+            _set_status(_trui("请先点「测试连接」，验证通过后才能保存", 'Test the connection before saving'), pal.warn)
             return
         if not commit_key(p, v):
-            _set_status("保存失败，请检查磁盘/权限后重试", pal.warn)
+            _set_status(_trui("保存失败，请检查磁盘/权限后重试", 'Save failed. Check disk and permissions.'), pal.warn)
             return
         key_verified[p] = v
         on_saved(sname, False)
         _on_close()
 
-    test_btn._command = _on_test
     ent.bind("<Return>", lambda _e: _on_test())
 
     def _verify_on_edit(_e=None):
@@ -425,15 +489,12 @@ def open_key_dialog(root, prefix=None, *, get_st, key_verified,
             state["verified"] = False
 
     for ev in ("<KeyRelease>", "<<Paste>>", "<<Cut>>", "<FocusOut>"):
-        ent.bind(ev, _verify_on_edit)
+        ent.bind(ev, _verify_on_edit, add="+")
 
     foot = tk.Frame(win, bg=pal.card_bg)
     foot.pack(fill="x", padx=pad, pady=(int(16 * sc), pad))
-    FlatButton(foot, text="取消", command=_on_close, bg=pal.elevated, fg=pal.muted,
-               hover_bg=pal.border_hl, hover_fg=pal.ink, font=ui, padx=16, pady=7).pack(side="right")
-    FlatButton(foot, text="保存", command=_on_save, bg=pal.accent, fg=pal.accent_text,
-               hover_bg=pal.accent_hl, hover_fg=pal.accent_text, font=ui,
-               padx=20, pady=7).pack(side="right", padx=(0, int(8 * sc)))
+    _dialog_button(foot, _trui("保存", "Save"), _on_save, "primary").pack(side="right")
+    _dialog_button(foot, _trui("取消", "Cancel"), _on_close, "ghost").pack(side="right", padx=(0, int(8 * sc)))
 
     _load_current()
     win.protocol("WM_DELETE_WINDOW", _on_close)
@@ -456,13 +517,13 @@ def show_history_dialog(root, items, on_restore, on_undo=None):
     _close_existing_dialog(root, "history")
     win = tk.Toplevel(root)
     _register_dialog(root, "history", win)
-    win.title("壁纸历史")
+    win.title(_trui("壁纸历史", 'Wallpaper history'))
     win.configure(bg=pal.card_bg)
     win.transient(root)
     win.resizable(True, True)
     sc = CS * _wscale()
     pad, ui = int(16 * sc), _df(13)
-    tk.Label(win, text="选择一组后回退到该组（含当时各屏成品）",
+    tk.Label(win, text=_trui("选择一组后回退到该组（含当时各屏成品）", 'Select a set to restore all available displays'),
              bg=pal.card_bg, fg=pal.muted, font=ui).pack(
         anchor="w", padx=pad, pady=(int(12 * sc), int(6 * sc)))
     # 先固定底部按钮栏与提示栏，再挂载可滚动列表区，防止 175%/200% DPI 缩矮裁失按钮
@@ -496,7 +557,7 @@ def show_history_dialog(root, items, on_restore, on_undo=None):
             stamp = "--"
         label = str(e.get("label") or e.get("path") or "")[:36]
         nscr = len(e.get("screens") or {})
-        lb.insert("end", "%s  %s%s" % (stamp, label, " · %d 屏" % nscr if nscr else ""))
+        lb.insert("end", "%s  %s%s" % (stamp, label, _trui(" · %d 屏", ' · %d displays') % nscr if nscr else ""))
 
     def _on_wheel(e):
         try:
@@ -516,30 +577,27 @@ def show_history_dialog(root, items, on_restore, on_undo=None):
 
     def do_restore():
         if not display:
-            hint.configure(text="当前暂无可回退的历史记录")
+            hint.configure(text=_trui("当前暂无可回退的历史记录", 'No history to restore'))
             return
         sel = list(lb.curselection())
         if not sel:
-            hint.configure(text="先选中一组历史")
+            hint.configure(text=_trui("先选中一组历史", 'Select a history set'))
             return
         idx = sel[0]
         if 0 <= idx < len(display):
             on_restore(display[idx])
             _close()
         else:
-            hint.configure(text="当前暂无可回退的历史记录")
+            hint.configure(text=_trui("当前暂无可回退的历史记录", 'No history to restore'))
 
-    FlatButton(btns, text="回退到该组", command=do_restore, accent=True,
-               font=ui, padx=14, pady=5).pack(side="left")
+    _dialog_button(btns, _trui("回退到该组", "Restore set"), do_restore, "primary").pack(side="left")
     if callable(on_undo):
-        FlatButton(btns, text="上一张", command=lambda: (on_undo(), _close()),
-                   bg=pal.elevated, fg=pal.ink, hover_bg=pal.border_hl, hover_fg=pal.ink,
-                   font=ui, padx=12, pady=5).pack(side="left", padx=(int(8 * sc), 0))
-    FlatButton(btns, text="关闭", command=_close, bg=pal.elevated, fg=pal.ink,
-               hover_bg=pal.border_hl, hover_fg=pal.ink, font=ui, padx=12, pady=5).pack(side="right")
+        _dialog_button(btns, _trui("上一张", "Previous"), lambda: (on_undo(), _close())).pack(
+            side="left", padx=(int(8 * sc), 0))
+    _dialog_button(btns, _trui("关闭", "Close"), _close, "ghost").pack(side="right")
     if not display:
-        hint.configure(text="还没有历史记录。成功换过壁纸后，这里会列出最近几组。")
-        lb.insert("end", "（暂无历史记录）")
+        hint.configure(text=_trui("还没有历史记录。成功换过壁纸后，这里会列出最近几组。", 'No history yet. Successful wallpaper changes will appear here.'))
+        lb.insert("end", _trui("（暂无历史记录）", '(No history)'))
     try:
         win.update_idletasks()
         _sx, _sy, work_w, work_h = _wp_util._work_area()
@@ -570,56 +628,60 @@ def open_sched_rule_dialog(root, on_add):
     _close_existing_dialog(root, "sched_add")
     win = tk.Toplevel(root)
     _register_dialog(root, "sched_add", win)
-    win.title("添加时段规则")
+    win.title(_trui("添加时段规则", 'Add time rule'))
     win.configure(bg=pal.card_bg)
     win.transient(root)
     win.resizable(True, True)
     sc = CS * _wscale()
     pad, ui = int(18 * sc), _df(13)
-    fv, tv, qv = tk.IntVar(value=21), tk.IntVar(value=24), tk.StringVar(value="夜空")
+    fv, tv, qv = tk.IntVar(value=21), tk.IntVar(value=24), tk.StringVar(value=_trui("夜空", 'night sky'))
 
     form = tk.Frame(win, bg=pal.card_bg)
     form.pack(fill="x", padx=pad, pady=(pad, int(6 * sc)))
-    for i, lab in enumerate(("开始（0-23）", "结束（0-23，24=次日）", "主题词（山/海/夜空/极简…）")):
+    for i, lab in enumerate((_trui("开始（0-23）", 'Start (0–23)'), _trui("结束（0-23，24=次日）", 'End (0–23, 24=next day)'), _trui("主题词（山/海/夜空/极简…）", 'Theme (mountains, sea, night sky…)'))):
         tk.Label(form, text=lab, bg=pal.card_bg, fg=pal.muted, font=ui).grid(
             row=i, column=0, sticky="w", padx=(0, int(10 * sc)), pady=int(6 * sc))
-    ttk.Combobox(form, textvariable=fv, values=list(range(24)), width=5,
-                 state="readonly", font=ui).grid(row=0, column=1, sticky="w", pady=int(6 * sc))
-    ttk.Combobox(form, textvariable=tv, values=list(range(24)) + [24], width=5,
-                 state="readonly", font=ui).grid(row=1, column=1, sticky="w", pady=int(6 * sc))
-    q_entry = tk.Entry(form, textvariable=qv, width=18, font=ui,
-                       bg=pal.side_bg, fg=pal.ink, insertbackground=pal.ink,
-                       relief="flat", highlightthickness=1,
-                       highlightbackground=pal.hairline, highlightcolor=pal.brass)
-    q_entry.grid(row=2, column=1, sticky="ew", pady=int(6 * sc), ipady=int(3 * sc))
+    start = MiniStepper(form, variable=fv, from_=0, to=23, bg=pal.card_bg, strict=True)
+    end = MiniStepper(form, variable=tv, from_=0, to=24, bg=pal.card_bg, strict=True)
+    start.grid(row=0, column=1, sticky="w", pady=int(6 * sc))
+    end.grid(row=1, column=1, sticky="w", pady=int(6 * sc))
+    q_field, q_entry = _dialog_entry(form, variable=qv)
+    q_field.grid(row=2, column=1, sticky="ew", pady=int(6 * sc))
     form.grid_columnconfigure(1, weight=1)
 
-    tk.Label(win, text="开始>结束 视为跨午夜（如 21→2 表示 21:00–02:00）",
+    tk.Label(win, text=_trui("开始>结束 视为跨午夜（如 21→2 表示 21:00–02:00）", 'Start > end crosses midnight (e.g. 21→2 is 21:00–02:00)'),
              bg=pal.card_bg, fg=pal.muted, font=ui, anchor="w").pack(
         fill="x", padx=pad, pady=(int(4 * sc), int(12 * sc)))
 
     def _close(_e=None):
         return _close_modal(win)
 
+    validation = tk.Label(win, text="", bg=pal.card_bg, fg=pal.warn, font=ui, anchor="w")
+    validation.pack(fill="x", padx=pad, pady=(0, int(4 * sc)))
+
     def _ok(_e=None):
         try:
-            f, t = int(fv.get()), int(tv.get())
-        except Exception:
+            f = int(start.entry.get().strip())
+            t = int(end.entry.get().strip())
+        except (ValueError, tk.TclError):
+            validation.configure(text=_trui("请输入整数小时", "Enter whole-number hours"))
             return "break"
+        if not (0 <= f <= 23 and 0 <= t <= 24):
+            validation.configure(text=_trui("开始须在 0–23，结束须在 0–24", "Start must be 0–23, end 0–24"))
+            return "break"
+        validation.configure(text="")
         if on_add(f, t, qv.get().strip()):
             _close()
         return "break"
 
     btns = tk.Frame(win, bg=pal.card_bg)
     btns.pack(fill="x", padx=pad, pady=(0, pad))
-    FlatButton(btns, text="取消", command=_close, bg=pal.elevated, fg=pal.muted,
-               hover_bg=pal.border_hl, hover_fg=pal.ink, font=ui, padx=14, pady=6).pack(side="right")
-    FlatButton(btns, text="保存", command=_ok, bg=pal.accent, fg=pal.accent_text,
-               hover_bg=pal.accent_hl, hover_fg=pal.accent_text, font=ui,
-               padx=16, pady=6).pack(side="right", padx=(0, int(8 * sc)))
+    _dialog_button(btns, _trui("保存", "Save"), _ok, "primary").pack(side="right")
+    _dialog_button(btns, _trui("取消", "Cancel"), _close, "ghost").pack(
+        side="right", padx=(0, int(8 * sc)))
 
     win.protocol("WM_DELETE_WINDOW", _close)
-    for w in (win, q_entry):
+    for w in (win, q_entry, start.entry, end.entry):
         w.bind("<Return>", _ok)
         w.bind("<Escape>", _close)
     try:
@@ -665,16 +727,14 @@ def _dialog_shell(root, title, width=420, height=280, slot=None):
 def open_tag_dialog(root, sid, current_tags, on_save):
     """自定义多标签编辑弹窗。"""
     pal = _pal()
-    win, body = _dialog_shell(root, "标签 / 分类", width=440, height=240, slot="tag")
+    win, body = _dialog_shell(root, _trui("标签 / 分类", 'Tags / categories'), width=440, height=240, slot="tag")
     sc, ui = CS * _wscale(), _df(13)
-    tk.Label(body, text="多个标签用逗号分隔，可当作分类筛选。",
+    tk.Label(body, text=_trui("多个标签用逗号分隔，可当作分类筛选。", 'Separate tags with commas to filter the archive.'),
              bg=pal.card_bg, fg=pal.muted, font=ui).pack(
         anchor="w", pady=(int(8 * sc), int(6 * sc)))
     var = tk.StringVar(value=", ".join(current_tags) if current_tags else "")
-    ent = tk.Entry(body, textvariable=var, bd=0, bg=pal.side_bg, fg=pal.ink,
-                   insertbackground=pal.ink, font=ui, highlightthickness=1,
-                   highlightbackground=pal.hairline, highlightcolor=pal.brass)
-    ent.pack(fill="x", ipady=int(6 * sc), pady=(0, int(12 * sc)))
+    field, ent = _dialog_entry(body, variable=var)
+    field.pack(fill="x", pady=(0, int(12 * sc)))
     foot = tk.Frame(body, bg=pal.card_bg)
     foot.pack(fill="x")
 
@@ -692,11 +752,9 @@ def open_tag_dialog(root, sid, current_tags, on_save):
             return "break"
         return _close()
 
-    FlatButton(foot, text="取消", command=_close, bg=pal.elevated, fg=pal.ink,
-               hover_bg=pal.border_hl, hover_fg=pal.ink, font=ui, padx=14, pady=5).pack(side="right")
-    FlatButton(foot, text="保存", command=_save, bg=pal.accent, fg=pal.accent_text,
-               hover_bg=pal.accent_hl, hover_fg=pal.accent_text, font=ui,
-               padx=14, pady=5).pack(side="right", padx=(0, int(8 * sc)))
+    _dialog_button(foot, _trui("保存", "Save"), _save, "primary").pack(side="right")
+    _dialog_button(foot, _trui("取消", "Cancel"), _close, "ghost").pack(
+        side="right", padx=(0, int(8 * sc)))
     win.protocol("WM_DELETE_WINDOW", _close)
     win.bind("<Escape>", _close)
     win.bind("<Return>", _save)
@@ -716,9 +774,9 @@ def _clip_hidden_label(text, limit=36):
 def open_hidden_dialog(root, entries, on_restore):
     """隐藏列表与恢复弹窗。"""
     pal = _pal()
-    win, body = _dialog_shell(root, "隐藏列表", width=460, height=360, slot="hidden")
+    win, body = _dialog_shell(root, _trui("隐藏列表", 'Hidden items'), width=460, height=360, slot="hidden")
     sc, ui = CS * _wscale(), _df(13)
-    tk.Label(body, text="已隐藏的壁纸不会出现在网格里，收藏记录仍保留。点恢复即可回到图库。",
+    tk.Label(body, text=_trui("已隐藏的壁纸不会出现在网格里，收藏记录仍保留。点恢复即可回到图库。", 'Hidden wallpapers stay in your favorites. Restore them to show in the grid.'),
              bg=pal.card_bg, fg=pal.muted, font=ui,
              wraplength=int(400 * sc), justify="left").pack(
         anchor="w", pady=(int(8 * sc), int(8 * sc)))
@@ -728,8 +786,7 @@ def open_hidden_dialog(root, entries, on_restore):
     # 先固定底部关闭栏再挂载可滚动列表区，防止 175%/200% 高分屏下关闭按钮被裁出视口
     foot = tk.Frame(body, bg=pal.card_bg)
     foot.pack(side="bottom", fill="x", pady=(int(10 * sc), 0))
-    FlatButton(foot, text="关闭", command=_close, bg=pal.elevated, fg=pal.ink,
-               hover_bg=pal.border_hl, hover_fg=pal.ink, font=ui, padx=14, pady=5).pack(side="right")
+    _dialog_button(foot, _trui("关闭", "Close"), _close, "ghost").pack(side="right")
 
     box = tk.Frame(body, bg=pal.card_bg)
     box.pack(fill="both", expand=True)
@@ -791,7 +848,7 @@ def open_hidden_dialog(root, entries, on_restore):
             except tk.TclError:
                 pass
         if not remaining:
-            tk.Label(inner, text="当前没有隐藏的壁纸。", bg=pal.card_bg, fg=pal.muted,
+            tk.Label(inner, text=_trui("当前没有隐藏的壁纸。", 'No hidden wallpapers.'), bg=pal.card_bg, fg=pal.muted,
                      font=ui).pack(anchor="w", pady=int(8 * sc))
         else:
             for ent in remaining:
@@ -810,9 +867,7 @@ def open_hidden_dialog(root, entries, on_restore):
                     if _alive(win):
                         _fill()
 
-                FlatButton(row, text="恢复", command=_restore, bg=pal.elevated, fg=pal.ink,
-                           hover_bg=pal.border_hl, hover_fg=pal.ink, font=ui,
-                           padx=10, pady=3).pack(side="right")
+                _dialog_button(row, _trui("恢复", "Restore"), _restore).pack(side="right")
                 tk.Label(row, text=_clip_hidden_label(raw), bg=pal.card_bg, fg=pal.ink,
                          font=ui, anchor="w").pack(side="left", fill="x", expand=True)
         _bind_wheel(win)

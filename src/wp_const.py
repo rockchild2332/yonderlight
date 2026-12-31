@@ -2,9 +2,13 @@
 """常量、跨平台路径、原子写与 DPI/字体基础定义（仅依赖标准库）。"""
 import contextlib, ctypes, os, re, sys, threading
 
-APP_VERSION = "2.17.0"
+APP_VERSION = "2.20.6"
 APP_AUTHOR = "Echo"
-APP_DISPLAY = "Echo's Wallpaper"
+APP_WORDMARK = "YONDERLIGHT"
+APP_NAME_ZH = "彼方"
+APP_DISPLAY = "Yonderlight · 彼方"
+APP_CREDIT = "DESIGNED BY ECHO"
+APP_USER_MODEL_ID = "Echo.Yonderlight"
 IS_FROZEN = getattr(sys, "frozen", False)
 APP_NAME = "WallpaperPicker"
 
@@ -14,12 +18,11 @@ IS_MAC = sys.platform == "darwin"
 
 
 def default_wall_dir():
-    """成品壁纸默认目录：用户图片目录下的 WallpaperPicker。"""
-    home = os.path.expanduser("~")
-    return os.path.join(home, "Pictures", APP_NAME)
+    """新用户的壁纸目录：个人图片目录；已有配置与环境变量覆盖不变。"""
+    return os.path.join(os.path.expanduser("~"), "Pictures", APP_NAME)
 
 
-WALL_DIR_DEFAULT = default_wall_dir()
+WALL_DIR_DEFAULT = os.environ.get("WP_TRIAL_WALL_DIR") or default_wall_dir()
 
 if IS_MAC:
     _DATA_DIR_FALLBACK = os.path.join(
@@ -56,12 +59,14 @@ ATOMIC_TMP_RE = re.compile(
 
 
 @contextlib.contextmanager
-def atomic_write(path, mode="wb", **kw):
-    """原子写文件：先写进程+线程隔离临时文件，成功后再 os.replace 替换目标。"""
+def atomic_write(path, mode="wb", *, before_replace=None, **kw):
+    """原子写文件：先写隔离临时文件；可在关闭后、原子替换前执行最后校验。"""
     tmp = f"{path}{ATOMIC_TMP_TMPL.format(pid=os.getpid(), tid=threading.get_ident())}"
     try:
         with open(tmp, mode, **kw) as f:
             yield f
+        if before_replace is not None:
+            before_replace()
         os.replace(tmp, path)
     except BaseException:
         try:
@@ -73,39 +78,54 @@ def atomic_write(path, mode="wb", **kw):
 
 
 def _migrate_legacy_data():
-    """首次以自包含模式启动时迁移 %APPDATA% 旧数据；显式 WP_DATA_DIR 时跳过。"""
-    if os.environ.get("WP_DATA_DIR"):
+    """仅显式批准时复制旧版资料；便携试用默认不动 APPDATA。"""
+    if os.environ.get("WP_DATA_DIR") or os.environ.get("WP_IMPORT_LEGACY") != "1":
         return
-    try:
-        if not os.path.isdir(LEGACY_DATA_DIR):
+    import shutil
+
+    def linked(path):
+        return os.path.islink(path) or getattr(os.path, "isjunction", lambda _: False)(path)
+
+    def copy_new(src, dst):
+        if linked(src) or linked(dst) or not os.path.isfile(src) or os.path.exists(dst):
             return
-        import shutil
-        for name in ("settings.json", "picsum_catalog.json", "thumbs", "wallpapers"):
+        created = False
+        try:
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            with open(src, "rb") as inp, open(dst, "xb") as out:
+                created = True
+                shutil.copyfileobj(inp, out)
+        except OSError:
+            if created:
+                try:
+                    os.remove(dst)
+                except OSError:
+                    pass
+
+    try:
+        if not os.path.isabs(LEGACY_DATA_DIR) or not os.path.isdir(LEGACY_DATA_DIR) or linked(LEGACY_DATA_DIR):
+            return
+        state_names = ("settings.json", "settings.json.bak", "library_state.json", "library_state.json.bak")
+        empty_state = not any(os.path.lexists(os.path.join(DATA_DIR, name)) for name in state_names)
+        names = (state_names if empty_state else ()) + ("picsum_catalog.json", "thumbs", "wallpapers")
+        for name in names:
             src = os.path.join(LEGACY_DATA_DIR, name)
             dst = os.path.join(DATA_DIR, name)
-            if os.path.isdir(src) and os.path.isdir(dst):
-                if not os.listdir(dst):
-                    try:
-                        shutil.rmtree(dst)
-                    except OSError:
-                        pass
-                else:
-                    for _root, _dirs, _files in os.walk(src):
-                        rel = os.path.relpath(_root, src)
-                        for _f in _files:
-                            s = os.path.join(_root, _f)
-                            d = os.path.join(dst, rel, _f) if rel != "." \
-                                else os.path.join(dst, _f)
-                            os.makedirs(os.path.dirname(d), exist_ok=True)
-                            if not os.path.exists(d):
-                                try:
-                                    shutil.move(s, d)
-                                except OSError:
-                                    pass
-                    continue
-            if os.path.exists(src) and not os.path.exists(dst):
-                shutil.move(src, dst)
-    except Exception:
+            if linked(src) or linked(dst):
+                continue
+            if os.path.isdir(src):
+                for cur, dirs, files in os.walk(src, followlinks=False):
+                    dirs[:] = [d for d in dirs if not linked(os.path.join(cur, d))]
+                    rel = os.path.relpath(cur, src)
+                    target = os.path.join(dst, rel)
+                    if linked(target):
+                        dirs[:] = []
+                        continue
+                    for name in files:
+                        copy_new(os.path.join(cur, name), os.path.join(target, name))
+            else:
+                copy_new(src, dst)
+    except OSError:
         pass
 
 

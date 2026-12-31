@@ -18,8 +18,8 @@ if exist "%PY%" (
     py -3.14 -c "import sys" >nul 2>&1
     if not errorlevel 1 (set "PY_LAUNCHER=py -3.14") else (set "PY_LAUNCHER=python")
 )
-%PY_LAUNCHER% -c "import sys" >nul 2>&1
-if errorlevel 1 (
+%PY_LAUNCHER% -c "import sys; assert sys.version_info >= (3,13)" >nul 2>&1
+if not "%ERRORLEVEL%"=="0" (
     echo [错误] 找不到可用的 Python 解释器。
     echo        写死的路径不存在，且 py -3.14 / python 都调不起来。
     echo        请先安装 Python 3.14，或修改本脚本的 PY 路径。

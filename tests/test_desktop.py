@@ -681,7 +681,7 @@ def test_tray_status_text():
           and len(tip_on) <= 120, tip_on)
     tip_off = T.tray_tooltip_text({"auto_rotate": False}, now=now)
     check("TS6q 关闭自动换图的 tooltip",
-          tip_off == "Echo's Wallpaper · 自动换图已关" and len(tip_off) <= 120,
+          tip_off == f"{T.APP_DISPLAY} · 自动换图已关" and len(tip_off) <= 120,
           tip_off)
     check("TS6r 倒计时格式 5390/7200",
           T._fmt_countdown(5390) == "1 小时 29 分钟"

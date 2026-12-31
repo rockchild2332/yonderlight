@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """设置页去框化高定视图与设置页交互控制器（弹窗已统一迁入 wp_dialogs）。"""
+from wp_i18n import t as _trui
 import copy
 import json
 import os
@@ -8,7 +9,7 @@ import time
 import tkinter as tk
 from tkinter import filedialog, messagebox
 
-from wp_const import APP_DISPLAY, APP_VERSION, CS, check_wall_dir
+from wp_const import APP_DISPLAY, APP_CREDIT, APP_VERSION, CS, check_wall_dir
 import wp_desktop as _wp_desktop
 from wp_dialogs import _df, _pal, _wscale, open_key_dialog, show_diag_dialog
 import wp_gallery as _wp_gallery
@@ -18,7 +19,9 @@ from wp_net import log
 import wp_settings
 import wp_sources as _wp_sources
 import wp_theme as _wp_theme
-from wp_widgets import DotChoice, FlatButton, StatusDot, TactileSwitch
+from wp_widgets import FlatButton, StatusDot
+from wp_controls import RoundedButton, SegmentedControl, MiniStepper, CompactSwitch
+from wp_i18n import t, normalize_lang_mode, display_source_name, display_source_status
 
 _KEY_HINT_FALLBACK = "在 {} 官网申请 API KEY 后粘贴到下方"
 _APPEARANCE_CHOICES = (
@@ -51,10 +54,8 @@ def _hairline(parent, pady=14):
 
 def _thin_btn(parent, text, command, font=None, padx=10, pady=4):
     pal = _pal()
-    btn = FlatButton(parent, text=text, command=command, bg=pal.win_bg, fg=pal.muted,
-                     hover_bg=pal.elevated, hover_fg=pal.ink, font=font or _df(13), padx=padx, pady=pady)
-    btn.configure(highlightthickness=1, highlightbackground=pal.hairline, bd=0)
-    return btn
+    return RoundedButton(parent, text=text, command=command, variant="secondary",
+                         host_bg=pal.win_bg, font=font or _df(13), padx=padx, pady=pady)
 
 
 def _section_row(box, title, desc="", *, hairline=True, pady=0):
@@ -81,7 +82,7 @@ class SettingsController:
     _UI_REF_KEYS = (
         ("_src_switches", dict), ("_src_switch_status", dict), ("_src_weight_vars", dict),
         ("_src_dots", dict), ("_src_rows", list), ("_theme_cards", dict),
-        ("_net_opts", dict),
+        ("_net_segment", None), ("_bak_warning_display", None),
         ("_diag_btn", None), ("_favio_status", None), ("_settings_recover_row", None),
         ("_recover_anchor", None),
         ("autostart_sw", None), ("autostart_status", None), ("startup_show_sw", None),
@@ -132,8 +133,9 @@ class SettingsController:
 
     def _sync_net_opts(self):
         cur = str((self.app.st or {}).get("net_mode") or "auto")
-        for k, opt in (self._get("_net_opts", {}) or {}).items():
-            _quiet(opt.set_active, k == cur)
+        seg = self._get("_net_segment")
+        if seg is not None:
+            _quiet(seg.set_value, cur)
 
     def _set_net_mode(self, mode):
         _quiet(self.app.net_mode.set, mode)
@@ -153,21 +155,21 @@ class SettingsController:
             box, text="", bg=pal.win_bg, fg=pal.warn, font=_df(13), anchor="w", justify="left")
         self._favio_status.pack(fill="x")
         rec_row = tk.Frame(box, bg=pal.win_bg)
-        tk.Label(rec_row, text="当前配置文件损坏，原文件受保护。", bg=pal.win_bg, fg=pal.warn,
+        tk.Label(rec_row, text=_trui("当前配置文件损坏，原文件受保护。", 'Settings are damaged. The original file is protected.'), bg=pal.win_bg, fg=pal.warn,
                  font=_df(13)).pack(side="left")
-        _thin_btn(rec_row, "重建配置…", self._recover_corrupt_settings).pack(side="right")
+        _thin_btn(rec_row, _trui("重建配置…", 'Rebuild…'), self._recover_corrupt_settings).pack(side="right")
         self._settings_recover_row = app._settings_recover_row = rec_row
         self._sync_settings_recovery_ui()
         self._apply_bak_warning()
 
         # 顶部标题区（同时作为坏档恢复行重挂载时的置顶锚点）
-        self._recover_anchor = tk.Label(box, text="偏好设定", bg=pal.win_bg, fg=pal.ink, font=_df(24), anchor="w")
+        self._recover_anchor = tk.Label(box, text=_trui("偏好设定", 'Preferences'), bg=pal.win_bg, fg=pal.ink, font=_df(24), anchor="w")
         self._recover_anchor.pack(fill="x")
-        tk.Label(box, text="克制留白，只保留真正影响日常体验的开关", bg=pal.win_bg, fg=pal.muted,
+        tk.Label(box, text=_trui("克制留白，只保留真正影响日常体验的开关", 'Make the daily experience your own.'), bg=pal.win_bg, fg=pal.muted,
                  font=_df(13), anchor="w").pack(fill="x", pady=(int(4 * CS), int(6 * CS)))
 
         # 发丝线行 1 — 黑白双生外观模式
-        _, _, r1_r = _section_row(box, "外观模式", "白色羊皮纸无框照片墙，或暗黑黑胶黄铜展厅")
+        _, _, r1_r = _section_row(box, _trui("外观模式", 'Appearance'), _trui("白色羊皮纸无框照片墙，或暗黑黑胶黄铜展厅", 'Parchment photo wall or dark vinyl gallery'))
         cur_mode = _wp_theme._resolve_theme(
             getattr(app, "theme_mode", None) or (app.st or {}).get("theme_mode") or "light")
         self._theme_cards = {}
@@ -183,30 +185,40 @@ class SettingsController:
                                highlightthickness=1, highlightbackground=pal.hairline, cursor="hand2")
             swatch.create_rectangle(int(15 * CS), 0, int(24 * CS), int(14 * CS), fill=c_acc, outline="")
             swatch.pack(side="left", padx=(0, int(6 * CS)))
-            lbl = tk.Label(sw_row, text=mname, bg=pal.win_bg, fg=(pal.ink if active else pal.muted),
+            lbl = tk.Label(sw_row, text=t(mname, {"light": "Parchment", "dark": "Vinyl"}.get(mkey, mname)), bg=pal.win_bg, fg=(pal.ink if active else pal.muted),
                            font=_df(13), cursor="hand2")
             lbl.pack(side="left")
             for w in (card, sw_row, swatch, lbl):
                 w.bind("<Button-1>", lambda _e, k=mkey: app.set_theme_mode(k))
             self._theme_cards[mkey] = (card, card, lbl)
         app._theme_cards = self._theme_cards
+        _, _, lang_right = _section_row(box, t("界面语言", "Language"), t("跟随系统或手动切换", "Follow the system or select a language"))
+        current = normalize_lang_mode((app.st or {}).get("ui_lang", "auto"))
+        def change_lang(mode):
+            old = normalize_lang_mode((app.st or {}).get("ui_lang", "auto"))
+            if app.set_ui_lang(mode) is False and _quiet(lang_seg.winfo_exists):
+                lang_seg.set_value(old)
+        lang_seg = SegmentedControl(lang_right, [("auto", t("自动", "Auto")), ("zh", "简体中文"), ("en", "English")],
+                                    value=current, on_change=change_lang, bg=pal.win_bg)
+        lang_seg.pack(side="right")
+        app._language_segment = lang_seg
 
         # 发丝线行 2 — 开机静默运行
         _hairline(box)
         r3_wrap = tk.Frame(box, bg=pal.win_bg)
         r3_wrap.pack(fill="x")
-        _, _, r3_r = _section_row(r3_wrap, "开机静默运行", "登录系统后隐入托盘，不打扰桌面视线", hairline=False)
+        _, _, r3_r = _section_row(r3_wrap, _trui("开机静默运行", 'Start at login'), _trui("登录系统后隐入托盘，不打扰桌面视线", 'Run quietly in the system tray'), hairline=False)
         self.autostart_status = app.autostart_status = tk.Label(
             r3_r, text="", bg=pal.win_bg, fg=pal.muted, font=_df(13))
         self.autostart_status.pack(side="left", padx=(0, int(10 * CS)))
-        self.autostart_sw = app.autostart_sw = TactileSwitch(
+        self.autostart_sw = app.autostart_sw = CompactSwitch(
             r3_r, value=False, command=self._toggle_autostart_main, bg=pal.win_bg)
         self.autostart_sw.pack(side="left")
 
         sub_row = tk.Frame(r3_wrap, bg=pal.win_bg)
-        tk.Label(sub_row, text="登录时直接显示主窗口", bg=pal.win_bg, fg=pal.muted,
+        tk.Label(sub_row, text=_trui("登录时直接显示主窗口", 'Show window at login'), bg=pal.win_bg, fg=pal.muted,
                  font=_df(13), anchor="w").pack(side="left")
-        self.startup_show_sw = app.startup_show_sw = TactileSwitch(
+        self.startup_show_sw = app.startup_show_sw = CompactSwitch(
             sub_row, value=bool((app.st or {}).get("startup_show")),
             command=self._toggle_startup_show, bg=pal.win_bg)
         self.startup_show_sw.pack(side="right")
@@ -225,38 +237,36 @@ class SettingsController:
             return lbl, b2
 
         self._save_dir_title, _ = _dir_row(
-            "壁纸保存目录", str(getattr(app, "wall_dir", "") or ""),
-            "更改…", self.pick_wall_dir, "打开", self.open_wall_dir)
+            _trui("壁纸保存目录", 'Wallpaper folder'), str(getattr(app, "wall_dir", "") or ""),
+            _trui("更改…", 'Change…'), self.pick_wall_dir, _trui("打开", 'Open'), self.open_wall_dir)
         app._save_dir_title = self._save_dir_title
         ld = str((app.st or {}).get("local_dir") or "")
         self._local_dir_title, self._local_clear_btn = _dir_row(
-            "本地图库目录", (ld or "（未设置）"),
-            "选择…", self.pick_local_dir, "清除", self._clear_local_dir,
+            _trui("本地图库目录", 'Local archive folder'), (ld or _trui("（未设置）", '(Not set)')),
+            _trui("选择…", 'Choose…'), self.pick_local_dir, _trui("清除", 'Clear'), self._clear_local_dir,
             hairline=False, pady=(int(12 * CS), 0), show2=bool(ld))
         app._local_dir_title = self._local_dir_title
 
         # 发丝线行 4 — 网络通路与图源策展
-        _, _, n1_r = _section_row(box, "网络通路", "自动跟随系统代理，或强制直连")
+        _, _, n1_r = _section_row(box, _trui("网络通路", 'Connection'), _trui("自动跟随系统代理，或强制直连", 'Follow system proxy or connect directly'))
         cur_net = str((app.st or {}).get("net_mode") or "auto")
-        self._net_opts = {}
-        for nk, nl in (("auto", "自动代理"), ("直连", "始终直连")):
-            opt = DotChoice(n1_r, nl, lambda m=nk: self._set_net_mode(m),
-                            active=(nk == cur_net), bg=pal.win_bg)
-            opt.pack(side="left", padx=(0, int(10 * CS)))
-            self._net_opts[nk] = opt
+        net_options = [("auto", _trui("自动代理", 'Automatic')), ("直连", _trui("始终直连", 'Always direct'))]
+        self._net_segment = SegmentedControl(n1_r, net_options, value=cur_net,
+                                             on_change=self._set_net_mode, bg=pal.win_bg)
+        self._net_segment.pack(side="left", padx=(0, int(10 * CS)))
         running = bool(self._diag_running or getattr(app, "_diag_running", False))
-        self._diag_btn = app._diag_btn = _thin_btn(n1_r, ("体检中…" if running else "全源体检"), self.run_diag)
+        self._diag_btn = app._diag_btn = _thin_btn(n1_r, (_trui("体检中…", 'Checking…') if running else _trui("全源体检", 'Check sources')), self.run_diag)
         if running:
             self._diag_btn.configure(state="disabled")
         self._diag_btn.pack(side="left")
 
         _, k1_l, k1_r = _section_row(
-            box, "图源开关与 API 密钥", "配置 Pexels / Unsplash 密钥，验证通过后自动保存",
+            box, _trui("图源开关与 API 密钥", 'Sources & API keys'), _trui("配置 Pexels / Unsplash 密钥，验证通过后自动保存", 'Configure and verify Pexels / Unsplash keys'),
             hairline=False, pady=(int(14 * CS), int(6 * CS)))
         self._key_summary = app._key_summary = tk.Label(
             k1_l, text="", bg=pal.win_bg, fg=pal.muted, font=_df(13), anchor="w", justify="left")
         self._key_summary.pack(anchor="w", pady=(int(2 * CS), 0))
-        _thin_btn(k1_r, "打开配置…", self._open_key_dialog).pack(anchor="n")
+        _thin_btn(k1_r, _trui("打开配置…", 'Configure…'), self._open_key_dialog).pack(anchor="n")
         self._refresh_key_summary()
 
         src_box = tk.Frame(box, bg=pal.win_bg)
@@ -268,14 +278,15 @@ class SettingsController:
         _hairline(box)
         foot = tk.Frame(box, bg=pal.win_bg)
         foot.pack(fill="x", pady=(int(2 * CS), int(12 * CS)))
-        tk.Label(foot, text="私藏数据：", bg=pal.win_bg, fg=pal.muted, font=_df(13)).pack(side="left")
-        _thin_btn(foot, "导出收藏", self.export_favs, padx=8, pady=3).pack(side="left")
-        _thin_btn(foot, "导入合并", self.import_favs, padx=8, pady=3).pack(side="left", padx=(int(6 * CS), 0))
+        tk.Label(foot, text=_trui("私藏数据：", 'Archive data: '), bg=pal.win_bg, fg=pal.muted, font=_df(13)).pack(side="left")
+        _thin_btn(foot, _trui("导出收藏", 'Export archive'), self.export_favs, padx=8, pady=3).pack(side="left")
+        _thin_btn(foot, _trui("导入合并", 'Import & merge'), self.import_favs, padx=8, pady=3).pack(side="left", padx=(int(6 * CS), 0))
         about_fn = (lambda: app.switch_tab("about")) if hasattr(app, "switch_tab") else (lambda: None)
-        FlatButton(foot, text="关于与快捷键", command=about_fn, bg=pal.win_bg, fg=pal.brass,
+        FlatButton(foot, text=_trui("关于与快捷键", 'About & shortcuts'), command=about_fn, bg=pal.win_bg, fg=pal.brass,
                    hover_bg=pal.elevated, hover_fg=pal.ink, font=_df(13), padx=6, pady=3).pack(side="right")
         tk.Label(foot, text=f"{APP_DISPLAY} v{APP_VERSION}", bg=pal.win_bg, fg=pal.muted,
                  font=_df(13)).pack(side="right", padx=(0, int(10 * CS)))
+        tk.Label(box, text=APP_CREDIT, bg=pal.win_bg, fg=pal.muted, font=_df(11)).pack(anchor="e")
 
         _last_w = [0]
 
@@ -309,14 +320,14 @@ class SettingsController:
         res = _quiet(wp_settings.settings_write_status)
         return res[1] if isinstance(res, tuple) and len(res) >= 2 else ""
     def _settings_block_text(self, fallback):
-        return {"occupied": "配置被占用，解除后请重启",
-                "corrupt": "配置损坏，原文件受保护"}.get(self._write_reason(), fallback)
+        return {"occupied": _trui("配置被占用，解除后请重启", 'Settings are busy. Restart after the file is released.'),
+                "corrupt": _trui("配置损坏，原文件受保护", 'Settings are damaged; original protected')}.get(self._write_reason(), fallback)
     def _settings_ui(self, fn):
         fn() if threading.current_thread() is threading.main_thread() else _quiet(self.app._ui, fn)
     def _announce_settings_load(self):
         src = getattr(self.app, "_settings_load_source", None) or wp_settings.settings_load_status()
-        msg = {"backup": "已从备份恢复配置", "corrupt": "配置损坏，当前为临时默认设置，原文件已保护",
-               "occupied": "配置被占用，解除后请重启"}.get(src)
+        msg = {"backup": _trui("已从备份恢复配置", 'Settings restored from backup'), "corrupt": _trui("配置损坏，当前为临时默认设置，原文件已保护", 'Temporary defaults in use; damaged settings protected'),
+               "occupied": _trui("配置被占用，解除后请重启", 'Settings are busy. Restart after the file is released.')}.get(src)
         if msg:
             self.app._set_status(msg)
         self._sync_settings_recovery_ui()
@@ -329,11 +340,16 @@ class SettingsController:
             pal, warn = _pal(), _quiet(wp_settings.settings_backup_warning) or ""
             lab = self._get("_favio_status")
             if warn:
-                app._set_status(warn)
+                message = t(warn, "Settings saved, but the backup could not be updated")
+                app._set_status(message)
                 if lab is not None:
-                    _quiet(lab.configure, text=warn, fg=pal.warn)
-            elif lab is not None and str(_quiet(lab.cget, "text") or "") == "主档已保存，但备份更新失败":
-                _quiet(lab.configure, text="", fg=pal.muted)
+                    _quiet(lab.configure, text=message, fg=pal.warn)
+                    self._bak_warning_display = (lab, message)
+            else:
+                previous = self._bak_warning_display
+                self._bak_warning_display = None
+                if previous is not None and lab is previous[0] and _quiet(lab.cget, "text") == previous[1]:
+                    _quiet(lab.configure, text="", fg=pal.muted)
 
         self._settings_ui(_apply)
 
@@ -362,8 +378,8 @@ class SettingsController:
         app = self.app
         if getattr(app, "_smoke_test", False) or self._write_reason() != "corrupt":
             return
-        if not messagebox.askyesno("重建配置",
-                                   "将保留原始坏档副本，并用当前可用配置重新建立。\n这不会从损坏文件里找回内容。取消则不做任何改动。",
+        if not messagebox.askyesno(_trui("重建配置", 'Rebuild settings'),
+                                   _trui("将保留原始坏档副本，并用当前可用配置重新建立。\n这不会从损坏文件里找回内容。取消则不做任何改动。", 'Keep a copy of the damaged file and rebuild from the current settings.\nThis cannot recover lost contents. Cancel makes no changes.'),
                                    **_dlg_kw(app)):
             return
         try:
@@ -371,8 +387,8 @@ class SettingsController:
         except Exception as e:
             log(f"rebuild settings fail {e}")
             ok = False
-        app._report_save_fail("⚠ 重建失败，原文件仍受保护，可重试") if not ok else (
-            app._set_status("已按当前可用配置重建"), self._apply_bak_warning())
+        app._report_save_fail(_trui("⚠ 重建失败，原文件仍受保护，可重试", '⚠ Rebuild failed; original protected. Try again.')) if not ok else (
+            app._set_status(_trui("已按当前可用配置重建", 'Settings rebuilt')), self._apply_bak_warning())
         self._sync_settings_recovery_ui()
 
     def _update_save_dir_btn(self):
@@ -385,13 +401,13 @@ class SettingsController:
     def _update_local_dir_btn(self):
         ld, lbl, cbtn = self.app.st.get("local_dir", ""), self._get("_local_dir_title"), self._local_clear_btn
         if lbl is not None:
-            _quiet(lbl.configure, text=(ld or "（未设置）"))
+            _quiet(lbl.configure, text=(ld or _trui("（未设置）", '(Not set)')))
         if cbtn is not None:
             (_quiet(cbtn.pack, side="left", padx=(int(6 * CS), 0)) if _quiet(cbtn.winfo_manager) != "pack" else None) if ld else _quiet(cbtn.pack_forget)
 
     def pick_local_dir(self):
         app, init = self.app, self.app.st.get("local_dir", "")
-        d = filedialog.askdirectory(title="选择本地图库文件夹（程序只读取，不修改不删除）",
+        d = filedialog.askdirectory(title=_trui("选择本地图库文件夹（程序只读取，不修改不删除）", 'Choose a local archive folder (read-only)'),
                                     initialdir=init if os.path.isdir(init) else os.path.expanduser("~"), **_dlg_kw(app))
         if not d:
             return
@@ -400,7 +416,7 @@ class SettingsController:
         if app.save() is False:
             app.st["local_dir"] = prev
         else:
-            app.status_var.set(f"本地图库已指向：{d}")
+            app.status_var.set(_trui(f"本地图库已指向：{d}", f'Local archive: {d}'))
         self._update_local_dir_btn()
 
     change_local_dir = pick_local_dir
@@ -413,18 +429,18 @@ class SettingsController:
         if app.save() is False:
             app.st["local_dir"] = prev
         else:
-            app.status_var.set("已清除本地图库目录")
+            app.status_var.set(_trui("已清除本地图库目录", 'Local archive cleared'))
         self._update_local_dir_btn()
 
     def pick_wall_dir(self):
         app, kw = self.app, _dlg_kw(self.app)
-        d = filedialog.askdirectory(title="选择壁纸保存文件夹",
+        d = filedialog.askdirectory(title=_trui("选择壁纸保存文件夹", 'Choose wallpaper folder'),
                                     initialdir=app.wall_dir if os.path.exists(app.wall_dir) else os.path.expanduser("~"), **kw)
         if not d:
             return
         d = os.path.normpath(d)
         if not check_wall_dir(d):
-            messagebox.showerror("无法使用该文件夹", f"目录不存在或不可写：\n{d}\n\n请换一个文件夹（如某个硬盘分区下的目录）。", **kw)
+            messagebox.showerror(_trui("无法使用该文件夹", 'Cannot use this folder'), _trui(f"目录不存在或不可写：\n{d}\n\n请换一个文件夹（如某个硬盘分区下的目录）。", f'Folder missing or not writable:\n{d}\n\nChoose another writable folder.'), **kw)
             return
         prev_dir, prev_st, idx = app.wall_dir, app.st.get("wall_dir"), app._gallery_index
         app.wall_dir = app.st["wall_dir"] = d
@@ -440,7 +456,7 @@ class SettingsController:
         self._update_save_dir_btn()
         if app._tab == "gallery":
             app._show_gallery(rescan=True)
-        messagebox.showinfo("壁纸保存位置", f"以后下载的壁纸将保存到：\n{d}", **kw)
+        messagebox.showinfo(_trui("壁纸保存位置", 'Wallpaper location'), _trui(f"以后下载的壁纸将保存到：\n{d}", f'New wallpapers will be saved to:\n{d}'), **kw)
 
     change_wall_dir = pick_wall_dir
     def _show_diag_dialog(self, rows): show_diag_dialog(self.app.root, rows)
@@ -450,7 +466,7 @@ class SettingsController:
 
     def _mk_diag(self, right):
         app, pal, running = self.app, _pal(), bool(self._diag_running or getattr(self.app, "_diag_running", False))
-        btn = FlatButton(right, text=("体检中…" if running else "开始体检"), command=self.run_diag,
+        btn = FlatButton(right, text=(_trui("体检中…", 'Checking…') if running else _trui("开始体检", 'Run check')), command=self.run_diag,
                          bg=pal.elevated, fg=pal.ink, hover_bg=pal.border_hl, hover_fg=pal.ink, font=_df(13), padx=16, pady=6)
         if running:
             btn.configure(state="disabled")
@@ -466,7 +482,7 @@ class SettingsController:
         _quiet(setattr, app, "_diag_running", True)
         btn = self._get("_diag_btn")
         if btn is not None:
-            _quiet(btn.configure, text="体检中…", state="disabled")
+            _quiet(btn.configure, text=_trui("体检中…", 'Checking…'), state="disabled")
 
         def _work():
             rows, S = [], _wp_sources
@@ -475,43 +491,43 @@ class SettingsController:
                 t0 = time.time()
                 try:
                     S.http_get(url, timeout=8)
-                    rows.append((f"缩略图 {who}", True, f"{time.time() - t0:.1f}s"))
+                    rows.append((_trui(f"缩略图 {who}", f'Thumbnail {who}'), True, f"{time.time() - t0:.1f}s"))
                 except Exception as e:
-                    rows.append((f"缩略图 {who}", False, str(e)[:50]))
+                    rows.append((_trui(f"缩略图 {who}", f'Thumbnail {who}'), False, str(e)[:50]))
 
             def _probe(name, fn):
                 t0 = time.time()
                 try:
                     n = fn()
-                    rows.append((f"检索 {name}", True,
-                                 f"{n} 张 / {time.time() - t0:.1f}s" if isinstance(n, int)
+                    rows.append((_trui(f"检索 {name}", f'Search {name}'), True,
+                                 _trui(f"{n} 张 / {time.time() - t0:.1f}s", f'{n} images / {time.time() - t0:.1f}s') if isinstance(n, int)
                                  else f"OK / {time.time() - t0:.1f}s"))
                 except Exception as e:
-                    rows.append((f"检索 {name}", False, str(e)[:50]))
+                    rows.append((_trui(f"检索 {name}", f'Search {name}'), False, str(e)[:50]))
 
             try:
                 if getattr(_wp_net, "_PROXY_OVERRIDE", None) != "DIRECT":
                     _wp_net.refresh_proxy(force=True)
                 ok, text = _wp_net.path_status_text()
-                rows.append(("通路", ok, text))
+                rows.append((_trui("通路", 'Route'), ok, text))
             except Exception as e:
-                rows.append(("通路", False, str(e)[:50]))
+                rows.append((_trui("通路", 'Route'), False, str(e)[:50]))
 
             _probe_thumb("https://picsum.photos/id/640/640/360", "Picsum")
-            _probe("Bing 归档", lambda: len(S.bing_search_items("山")))
+            _probe(_trui("Bing 归档", 'Bing archive'), lambda: len(S.bing_search_items("山")))
             _probe_thumb("https://www.bing.com/th?id=OHR.FrostySquirrel_EN-US5169660143_640x360.jpg", "Bing")
             _probe("SkyPixel", lambda: len(S.skypixel_search("mountain", n=8)))
             ld = app.st.get("local_dir", "")
             if ld and os.path.isdir(ld):
-                _probe("本地库", lambda: len(S.local_scan(ld, n=8)))
+                _probe(_trui("本地库", 'Local archive'), lambda: len(S.local_scan(ld, n=8)))
             else:
-                rows.append(("检索 本地库", False, "未设置本地目录（设置→本地图库目录）"))
+                rows.append((_trui("检索 本地库", 'Search local archive'), False, _trui("未设置本地目录（设置→本地图库目录）", 'Set a local folder in Preferences')))
 
             def _show():
                 try:
                     b = self._get("_diag_btn")
                     if b is not None:
-                        _quiet(b.configure, text="全源体检", state="normal")
+                        _quiet(b.configure, text=_trui("全源体检", 'Check sources'), state="normal")
                     self._diag_running = False
                     _quiet(setattr, app, "_diag_running", False)
                     self._show_diag_dialog(rows)
@@ -526,28 +542,28 @@ class SettingsController:
     def export_favs(self):
         app, pal = self.app, _pal()
         p = filedialog.asksaveasfilename(
-            title="导出收藏", defaultextension=".json", initialfile=f"{APP_DISPLAY}_favorites.json",
-            filetypes=[("JSON 备份", "*.json")], **_dlg_kw(app))
+            title=_trui("导出收藏", 'Export archive'), defaultextension=".json", initialfile=f"{APP_DISPLAY}_favorites.json",
+            filetypes=[(_trui("JSON 备份", 'JSON backup'), "*.json")], **_dlg_kw(app))
         if not p:
             return
         lab = self._get("_favio_status")
         try:
             payload = _wp_gallery.write_export_file(p, app.st)
-            n, note = len(payload.get("favorites") or []), "（仅元数据，不含图片文件）"
-            app.status_var.set(f"已导出 {n} 张收藏{note} → {p}")
+            n, note = len(payload.get("favorites") or []), _trui("（仅元数据，不含图片文件）", '(Metadata only, no images)')
+            app.status_var.set(_trui(f"已导出 {n} 张收藏{note} → {p}", f'Exported {n} favorites{note} → {p}'))
             if lab is not None:
-                lab.configure(text=f"✓ 导出 {n} 张收藏到：\n{p}\n{note}", fg=pal.ink)
+                lab.configure(text=_trui(f"✓ 导出 {n} 张收藏到：\n{p}\n{note}", f'✓ Exported {n} favorites to:\n{p}\n{note}'), fg=pal.ink)
         except Exception as e:
-            app.status_var.set(f"导出失败：{str(e)[:80]}")
+            app.status_var.set(_trui(f"导出失败：{str(e)[:80]}", f'Export failed: {str(e)[:80]}'))
             if lab is not None:
-                lab.configure(text=f"✗ 导出失败：{str(e)[:60]}", fg=pal.muted)
+                lab.configure(text=_trui(f"✗ 导出失败：{str(e)[:60]}", f'✗ Export failed: {str(e)[:60]}'), fg=pal.muted)
         self._apply_bak_warning()
 
     export_favorites = export_favs
 
     def import_favs(self):
         app, pal = self.app, _pal()
-        p = filedialog.askopenfilename(title="导入收藏", filetypes=[("JSON 备份", "*.json")], **_dlg_kw(app))
+        p = filedialog.askopenfilename(title=_trui("导入收藏", 'Import archive'), filetypes=[(_trui("JSON 备份", 'JSON backup'), "*.json")], **_dlg_kw(app))
         if not p:
             return
         lab = self._get("_favio_status")
@@ -558,9 +574,9 @@ class SettingsController:
             if reason:
                 raise ValueError(reason)
         except Exception as e:
-            app.status_var.set(f"导入失败：{str(e)[:80]}")
+            app.status_var.set(_trui(f"导入失败：{str(e)[:80]}", f'Import failed: {str(e)[:80]}'))
             if lab is not None:
-                lab.configure(text=f"✗ 导入失败：{str(e)[:60]}", fg=pal.muted)
+                lab.configure(text=_trui(f"✗ 导入失败：{str(e)[:60]}", f'✗ Import failed: {str(e)[:60]}'), fg=pal.muted)
             self._apply_bak_warning()
             return
         fav_raw = app.st.get("favorites")
@@ -570,7 +586,7 @@ class SettingsController:
         _wp_gallery.apply_import_fields(app.st, candidate)
         if not app._save_ok():
             _wp_gallery.restore_import_fields(app.st, snap)
-            msg = self._settings_block_text("导入失败：设置未能保存")
+            msg = self._settings_block_text(_trui("导入失败：设置未能保存", 'Import failed: could not save settings'))
             app.status_var.set(msg)
             if lab is not None:
                 lab.configure(text="✗ " + msg, fg=pal.muted)
@@ -580,14 +596,14 @@ class SettingsController:
                  else {"sid": sid}
                  for sid in _wp_gallery.newly_imported_sids(before, app.st.get("favorites") or [])]
         stats = app._queue_pin_items(items)
-        msg = f"导入完成：新增 {added} 张，重复 {dup} 张，无效 {invalid} 张"
+        msg = _trui(f"导入完成：新增 {added} 张，重复 {dup} 张，无效 {invalid} 张", f'Imported: {added} new, {dup} duplicates, {invalid} invalid')
         note = _wp_gallery.pin_batch_note(stats)
         if note:
             msg = f"{msg}；{note}"
         if lab is not None:
             partial = bool(stats["deferred"] or stats["rejected"])
-            lab.configure(text=f"{'' if partial else '✓ '}从 {os.path.basename(p)} {msg}"
-                               f"{'（收藏已保存）' if partial else '（已保存）'}", fg=pal.ink)
+            lab.configure(text=_trui(f"{'' if partial else '✓ '}从 {os.path.basename(p)} {msg}"
+                               f"{'（收藏已保存）' if partial else '（已保存）'}", f"{('' if partial else '✓ ')}From {os.path.basename(p)} {msg}{(' (Favorites saved)' if partial else ' (Saved)')}"), fg=pal.ink)
         if app._tab == "gallery":
             app._show_gallery(rescan=False)
         app.status_var.set(msg)
@@ -606,7 +622,7 @@ class SettingsController:
     def _repair_autostart(self):
         app = self.app
         _wp_desktop._repair_autostart(self._startup_show_flag(),
-                                      on_repaired=lambda: app._ui(lambda: app.status_var.set("已自动修复开机自启命令")))
+                                      on_repaired=lambda: app._ui(lambda: app.status_var.set(_trui("已自动修复开机自启命令", 'Startup command repaired'))))
     def _cleanup_legacy_task(self):
         if not getattr(self.app, "_cleanup_legacy_task_done", False):
             self.app._cleanup_legacy_task_done = True
@@ -617,13 +633,13 @@ class SettingsController:
             new = not self._autostart_state()
             ok = self._autostart_on() if new else self._autostart_off()
             if ok is False:
-                raise OSError("注册表写入失败")
+                raise OSError(_trui("注册表写入失败", 'Registry update failed'))
             self._update_autostart_ui()
-            app.status_var.set("已开启：登录 Windows 后自动运行" if new else "已关闭开机自启")
+            app.status_var.set(_trui("已开启：登录 Windows 后自动运行", 'Enabled: run at Windows login') if new else _trui("已关闭开机自启", 'Startup disabled'))
         except Exception as e:
             log(f"autostart toggle fail {e}")
             _quiet(self._update_autostart_ui)
-            app.status_var.set(f"开机自启设置失败：{str(e)[:60]}")
+            app.status_var.set(_trui(f"开机自启设置失败：{str(e)[:60]}", f'Startup setting failed: {str(e)[:60]}'))
     toggle_autostart = _toggle_autostart_main
 
     def _update_autostart_ui(self):
@@ -632,7 +648,7 @@ class SettingsController:
         if sw is not None:
             _quiet(sw.set, on)
         if st is not None:
-            _quiet(st.configure, text="已开启" if on else "未开启", fg=pal.brass if on else pal.muted)
+            _quiet(st.configure, text=_trui("已开启", 'Enabled') if on else _trui("未开启", 'Disabled'), fg=pal.brass if on else pal.muted)
         row, sub = self._get("_startup_show_row"), self._get("startup_show_sw")
         if row is not None:
             _quiet(row.pack_forget)
@@ -655,7 +671,7 @@ class SettingsController:
         if self._autostart_state():
             try:
                 if self._autostart_on() is False:
-                    raise OSError("注册表写入失败")
+                    raise OSError(_trui("注册表写入失败", 'Registry update failed'))
                 log(f"autostart cmd rewritten (startup_show={on})")
             except Exception as e:
                 log(f"autostart rewrite fail {e}")
@@ -663,9 +679,9 @@ class SettingsController:
                 if sub is not None:
                     _quiet(sub.set, prev)
                 _quiet(app.save)
-                app.status_var.set(f"开机自启启动项更新失败：{str(e)[:60]}")
+                app.status_var.set(_trui(f"开机自启启动项更新失败：{str(e)[:60]}", f'Startup update failed: {str(e)[:60]}'))
                 return
-        app.status_var.set("下次开机：直接显示主界面" if on else "下次开机：托盘静默运行")
+        app.status_var.set(_trui("下次开机：直接显示主界面", 'Next login: show window') if on else _trui("下次开机：托盘静默运行", 'Next login: run in tray'))
 
     _on_toggle_startup_show = _toggle_startup_show
 
@@ -684,7 +700,7 @@ class SettingsController:
         if val is not None:
             app.st["net_mode"] = val
         self._apply_net_mode()
-        if app._save_then("网络通路已切换，点「换一批」试试") is False:
+        if app._save_then(t("网络通路已切换，点「换一批」试试", "Network route changed. Try Refresh.")) is False:
             if prev_has:
                 app.st["net_mode"] = prev_mode
             else:
@@ -703,8 +719,8 @@ class SettingsController:
 
     def _src_status_text(self, p):
         if not self._src_enabled_flag(p):
-            return "已停用"
-        return _wp_sources.source_status(p)
+            return _trui("已停用", 'Disabled')
+        return display_source_status(_wp_sources.source_status(p))
 
     def _refresh_src_status(self):
         self._refresh_key_summary()
@@ -748,21 +764,18 @@ class SettingsController:
             dot = StatusDot(row, color=self._src_dot_color(p), bg=row_bg)
             dot.pack(side="left", padx=(0, int(8 * CS)))
             self._src_dots[p] = dot
-            tk.Label(row, text=name, bg=row_bg, fg=pal.ink, font=_df(13), anchor="w").pack(side="left")
+            tk.Label(row, text=display_source_name(name), bg=row_bg, fg=pal.ink, font=_df(13), anchor="w").pack(side="left")
             if s.get("needs_key"):
                 tk.Label(row, text="KEY", bg=row_bg, fg=pal.muted, font=_df(12)).pack(
                     side="left", padx=(int(6 * CS), 0))
-            sw = TactileSwitch(row, value=bool(on_map.get(p, True)), bg=row_bg,
+            sw = CompactSwitch(row, value=bool(on_map.get(p, True)), bg=row_bg,
                                command=lambda pp=p: self._toggle_src(pp))
             sw.pack(side="right")
             if s.get("in_mix") or s.get("in_theme"):
                 def_w = {"p": 24, "b": 14}.get(p, 18 if s.get("needs_key") else 36)
                 init_w = _quiet(int, w_map.get(p, def_w))
                 wv = tk.IntVar(value=max(0, min(60, def_w if init_w is None else init_w)))
-                sp = tk.Spinbox(row, from_=0, to=60, increment=2, width=4, textvariable=wv, font=_df(13),
-                                bg=pal.card_bg, fg=pal.ink, insertbackground=pal.ink, relief="flat",
-                                buttonbackground=pal.card_bg, highlightthickness=1,
-                                highlightbackground=pal.hairline, wrap=True)
+                sp = MiniStepper(row, variable=wv, from_=0, to=60, step=2, width=86, bg=row_bg)
                 sp.pack(side="right", padx=(0, int(10 * CS)))
 
                 def _apply(_ev=None, pp=p, wv=wv, spin=sp, dw=def_w):
@@ -784,26 +797,14 @@ class SettingsController:
                     m = dict(old_dict)
                     m[pp] = v
                     app.st["source_weights"] = m
-                    if app._save_then(f"{pp} 权重 → {v} 张/池（自动融合即时生效）") is False:
+                    if app._save_then(t("{p} 权重 → {v} 张/池（自动融合即时生效）", "{p} weight → {v} per pool (applied immediately)", p=pp, v=v)) is False:
                         if prev_map is None:
                             app.st.pop("source_weights", None)
                         else:
                             app.st["source_weights"] = prev_map
                         _quiet(wv.set, fallback_v)
 
-                sp.bind("<FocusOut>", _apply)
-                sp.bind("<Return>", _apply)
-
-                def _debounce(pp=p, a=_apply):
-                    old_job, root = self._weight_timers.pop(pp, None), getattr(app, "root", None)
-                    if old_job is not None and root is not None:
-                        _quiet(root.after_cancel, old_job)
-                    if root is not None and hasattr(root, "after"):
-                        self._weight_timers[pp] = root.after(800, a)
-                    else:
-                        a()
-
-                sp.configure(command=_debounce)
+                sp.set_on_commit(lambda _value, apply=_apply: apply())
                 self._src_weight_vars[p] = wv
             st_lbl = tk.Label(row, text=self._src_status_text(p), bg=row_bg, fg=pal.muted,
                               font=_df(13), anchor="e")
@@ -831,7 +832,7 @@ class SettingsController:
         dot = (self._get("_src_dots", {}) or {}).get(p)
         if dot is not None:
             _quiet(dot.set_color, self._src_dot_color(p))
-        app.status_var.set(f"图源 {p} 已{'停用' if not on else '启用'}（下次加载自动融合时生效）")
+        app.status_var.set(_trui(f"图源 {p} 已{'停用' if not on else '启用'}（下次加载自动融合时生效）", f"Source {p} {('disabled' if not on else 'enabled')} (effective on next load)"))
 
     def _refresh_key_summary(self):
         srcs, lines = self.app.st.get("sources") or {}, []
@@ -842,14 +843,14 @@ class SettingsController:
             raw = srcs.get(p)
             key = str((raw.get("key", "") if isinstance(raw, dict) else raw) or "").strip()
             if not key:
-                lines.append(f"· {name}：未配置")
+                lines.append(_trui(f"· {name}：未配置", f'· {name}: Not configured'))
                 continue
-            st = (_quiet(s["status_fn"]) if s.get("status_fn") else None) or "已配置"
+            st = display_source_status((_quiet(s["status_fn"]) if s.get("status_fn") else None) or _trui("已配置", 'Configured'))
             mask = f"{key[:4]}…{key[-4:]}" if len(key) > 12 else "…"
-            lines.append(f"· {name}：{mask}   {st}")
+            lines.append(t(f"· {name}：{mask}   {st}", f"· {name}: {mask}   {st}"))
         lbl = self._get("_key_summary")
         if lbl is not None:
-            _quiet(lbl.configure, text="\n".join(lines) if lines else "本版本无需 API KEY", fg=_pal().muted)
+            _quiet(lbl.configure, text="\n".join(lines) if lines else _trui("本版本无需 API KEY", 'No API key needed'), fg=_pal().muted)
 
     def _open_key_dialog(self, prefix=None):
         """打开 API KEY 弹窗（内含 test_btn「测试连接」，测试连接通过后才能保存）。"""
@@ -861,10 +862,10 @@ class SettingsController:
             app.root, prefix, get_st=lambda: app.st, key_verified=kv, post_ui=app._ui,
             commit_key=self._commit_key,
             on_saved=lambda sname, cleared=False: (
-                app.status_var.set(f"{sname} KEY 已移除，该源已停用" if cleared else f"{sname} KEY 已保存，即时生效"),
+                app.status_var.set(_trui(f"{sname} KEY 已移除，该源已停用", f'{sname} key removed; source disabled') if cleared else _trui(f"{sname} KEY 已保存，即时生效", f'{sname} key saved')),
                 self._refresh_key_summary()),
             sources=_wp_sources.SOURCES, verify_key=_wp_sources.verify_key,
-            key_hint_fallback=_KEY_HINT_FALLBACK)
+            key_hint_fallback=t(_KEY_HINT_FALLBACK, "Get an API key from {} and paste it below"))
 
     def _commit_key(self, prefix, value):
         app, srcs = self.app, self.app.st.get("sources")
@@ -906,11 +907,11 @@ class SettingsController:
                 ok_all = False
         if not silent:
             if ok_all:
-                app.status_var.set("API KEY 已保存，即时生效")
+                app.status_var.set(_trui("API KEY 已保存，即时生效", 'API key saved'))
                 for p in changed:
                     fn = (_wp_sources.SOURCES.get(p) or {}).get("probe_fn")
                     if fn and _wp_sources._source_key(p):
                         _quiet(fn)
             else:
-                app.status_var.set(self._settings_block_text("⚠ KEY 保存失败，请检查磁盘/权限后重试"))
+                app.status_var.set(self._settings_block_text(_trui("⚠ KEY 保存失败，请检查磁盘/权限后重试", '⚠ Key save failed. Check disk and permissions.')))
         return ok_all

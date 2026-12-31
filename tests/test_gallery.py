@@ -698,22 +698,22 @@ def test_pin_generation_queue_and_index():
 
 
 def test_offline_thumb_local_path():
-    import inspect
     import wallpaper_picker_gui as gui
     import wp_grid_view
-    src = inspect.getsource(wp_grid_view.GridController.load_thumb)
-    check("L1 离线收藏缩略走 make_local_thumb",
-          "_offline" in src and "make_local_thumb" in src)
-    check("L2 原本地 l 前缀路径仍在",
-          'sid[:1] == "l"' in src)
 
     jpg = _write_jpeg(os.path.join(_TMP, "offline_full.jpg"), (40, 50, 60))
     seen = {"local": 0, "http": 0}
-    real_mlt = wp_grid_view.make_local_thumb
+    real_mlt = wp_grid_view.load_local_preview_rgb
+    old_cached = wp_grid_view.load_cached_thumb
+    old_write = wp_grid_view.atomic_write
 
-    def _mlt(path, sid):
+    def _mlt(path):
         seen["local"] += 1
-        return real_mlt(path, sid)
+        return real_mlt(path)
+
+    def _not_local(*_a, **_k):
+        seen["shared_cache"] = seen.get("shared_cache", 0) + 1
+        raise RuntimeError("offline local image must not access remote cache")
 
     def _http(*_a, **_k):
         seen["http"] += 1
@@ -736,7 +736,8 @@ def test_offline_thumb_local_path():
         def _ui(self, fn):
             pass
 
-    wp_grid_view.make_local_thumb = _mlt
+    wp_grid_view.load_local_preview_rgb = _mlt
+    wp_grid_view.load_cached_thumb = wp_grid_view.atomic_write = _not_local
     old_http = wp_grid_view.http_get
     wp_grid_view.http_get = _http
     try:
@@ -745,8 +746,11 @@ def test_offline_thumb_local_path():
             {"sid": "n999", "full": jpg, "_offline": True, "thumb": "", "label": "o"},
             _Card(), 0.0, gen=1)
     finally:
-        wp_grid_view.make_local_thumb = real_mlt
+        wp_grid_view.load_local_preview_rgb = real_mlt
+        wp_grid_view.load_cached_thumb, wp_grid_view.atomic_write = old_cached, old_write
         wp_grid_view.http_get = old_http
+    check("L1 离线收藏直接解码本地像素", seen["local"] == 1, repr(seen))
+    check("L2 本地图不访问共享 SID 缩略缓存", not seen.get("shared_cache"), repr(seen))
     check("L3 离线非 l 前缀冷缩略不走网络大图",
           seen["local"] == 1 and seen["http"] == 0, repr(seen))
 

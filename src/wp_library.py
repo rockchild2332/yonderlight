@@ -544,15 +544,16 @@ def _resolve_full_url(item):
 
 
 def _read_item_bytes(item):
-    full = item.get("full") if isinstance(item, dict) else ""
+    from wp_preview_cache import classify_image_request, local_image_path
     sid = str(item.get("sid") or "")
-    if isinstance(full, str) and full and not full.startswith(("http://", "https://")) and os.path.isfile(full):
-        return http_get(full)
     url = _resolve_full_url(item)
-    if not url:
-        raise PinFavoriteError(f"收藏缺少可下载地址: {sid}")
-    if isinstance(url, str) and not url.startswith(("http://", "https://")) and not os.path.isfile(url):
-        raise PinFavoriteError(f"本地原图不存在: {url}")
+    kind = classify_image_request(item, url)
+    if kind == "local":
+        url = local_image_path(item, url)
+        if not os.path.isfile(url):
+            raise PinFavoriteError("本地原图不存在或无法读取")
+    elif kind != "remote":
+        raise PinFavoriteError(f"收藏缺少可用原图地址: {sid}")
     return http_get(url)
 
 

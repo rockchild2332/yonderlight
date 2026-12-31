@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """精选横幅控制器与黑胶黄铜展厅主舞台（VinylShowcaseController）模块。"""
+from wp_i18n import t as _trui
 import io
 import os
 import threading
@@ -8,10 +9,15 @@ import tkinter as tk
 from PIL import Image, ImageTk
 
 from wp_const import CS, atomic_write
-from wp_net import _PROXY_SEM, http_get, log
-from wp_render import _rounded_mask, draw_minimal_icon
+from wp_net import _PROXY_SEM, RequestCancelled, http_get, log
+from wp_net import http_get as _default_http_get
+from wp_controls_buttons import RoundedButton
+from wp_interactive_image import (_fit_cover_rounded, check_cancelled, cancellable_slot,
+                                  interactive_download, write_active, decode_rgb)
+from wp_preview_cache import (classify_image_request, local_image_path, read_active,
+                              hero_cache_path as _preview_cache_path, legacy_preview_path)
 from wp_sources import (
-    PREVIEW_CACHE, load_cached_thumb, make_local_thumb,
+    load_cached_thumb,
     res_tag_of, src_name_of, thumb_path, thumb_url,
 )
 import wp_sources as _wp_sources
@@ -19,6 +25,11 @@ import wp_theme as _wp_theme
 from wp_theme import _hex2rgb, contrast_ratio, lerp_color
 from wp_util import current_win_scale, dyn_font, register_scale_listener
 from wp_widgets import BrassScaleSlider, _canvas_round_rect
+from wp_hero_compat import HeroController
+from wp_caption_view import CaptionLine
+from wp_latest_jobs import LatestJobPool
+from wp_filmstrip import FilmstripJobs, film_identity
+from wp_i18n import t, fmt_interval_short, display_source_name
 
 
 def _quiet(fn, *args, **kwargs):
@@ -29,34 +40,15 @@ def _quiet(fn, *args, **kwargs):
         return None
 
 
-def _preview_cache_path(sid):
-    fn = getattr(_wp_sources, "preview_cache_path", None)
-    if callable(fn):
-        return fn(sid)
-    os.makedirs(PREVIEW_CACHE, exist_ok=True)
-    return os.path.join(PREVIEW_CACHE, f"{sid}.jpg")
+def _artwork_identity(item, dimensions):
+    """Resolve source before SID-based caches; same SID can refer to local or remote."""
+    url = _wp_sources.full_url(item, *dimensions)
+    kind = classify_image_request(item, url)
+    source = local_image_path(item, url) if kind == "local" else url
+    return kind, str(item.get("sid") or ""), source
 
 
-def _fit_cover_rounded(img_rgb, size, radius, bg_rgb=None):
-    """按 cover 方式裁切缩放并贴上抗锯齿圆角蒙版；bg_rgb=None 时输出透明四角 RGBA。"""
-    W, H = max(2, int(size[0])), max(2, int(size[1]))
-    pic = img_rgb.convert("RGB")
-    scale = max(W / max(1, pic.width), H / max(1, pic.height))
-    nw, nh = max(W, int(pic.width * scale)), max(H, int(pic.height * scale))
-    pic = pic.resize((nw, nh), Image.LANCZOS)
-    x0, y0 = (nw - W) // 2, (nh - H) // 2
-    pic = pic.crop((x0, y0, x0 + W, y0 + H))
-    mask = _rounded_mask((W, H), radius=radius)
-    if bg_rgb is None:
-        rgba = pic.convert("RGBA")
-        rgba.putalpha(mask)
-        return rgba
-    out = Image.new("RGB", (W, H), bg_rgb)
-    out.paste(pic, (0, 0), mask)
-    return out
-
-
-def _sync_gallery_toolbar_bg(tb, col_hex):
+def _sync_gallery_toolbar_bg(tb, col_hex, *, controls=True):
     """安全同步 GalleryToolbar 全部容器、微词标签与按钮底色（不触碰 wp_gallery_view）。"""
     frame = getattr(tb, "frame", None) if (tb is not None and col_hex) else None
     if frame is None or not _quiet(frame.winfo_exists):
@@ -71,81 +63,41 @@ def _sync_gallery_toolbar_bg(tb, col_hex):
             _quiet(item.configure, bg=col_hex)
             for sub in (_quiet(item.winfo_children) or ()):
                 _quiet(sub.configure, bg=col_hex)
+    if not controls:
+        return
     for bname in ("retry_btn", "hidden_btn"):
         btn = getattr(tb, bname, None)
         if btn is not None and hasattr(btn, "set_state"):
+            if hasattr(btn, "set_host_bg"):
+                _quiet(btn.set_host_bg, col_hex)
             _quiet(btn.set_state, bg=col_hex)
 
 
-class HeroController:
-    """精选横幅零网络、零 PIL 轻量兼容桩（保留历史接口与 timer 句柄维护）。"""
-
-    HERO_DWELL = 7000
-
-    def __init__(self, app):
-        self.app, self._hero_pool, self._hero_idx, self._hero_job = app, [], 0, None
-
-    def reset_canvas_state(self):
-        self.timer_pause()
-        self._hero_pool, self._hero_idx = [], 0
-
-    def draw_hero(self): pass
-    def hero_click(self, _e=None): pass
-    def hero_cta(self, _on): pass
-    def hero_cta_apply(self, _e): pass
-    def build_pager(self): pass
-    def paint_pager(self): pass
-    def load_hero(self, _item): pass
-
-    def sync_hero(self, items):
-        self._hero_pool, self._hero_idx = list(items or [])[:4], 0
-
-    def timer_reset(self):
-        app = self.app
-        if self._hero_job:
-            _quiet(app.root.after_cancel, self._hero_job)
-        self._hero_job = None
-        pool = self._hero_pool or getattr(app, "_hero_pool", [])
-        if getattr(app, "_tab", "") == "mix" and not getattr(app, "_searching", False) and len(pool) > 1:
-            self._hero_job = app.root.after(self.HERO_DWELL, self.hero_next)
-        app._hero_job = self._hero_job
-
-    def timer_pause(self):
-        app = self.app
-        if self._hero_job:
-            _quiet(app.root.after_cancel, self._hero_job)
-        self._hero_job = app._hero_job = None
-
-    def hero_next(self):
-        if len(self._hero_pool) >= 2:
-            self._hero_idx = (self._hero_idx + 1) % len(self._hero_pool)
-
-    def hero_goto(self, idx):
-        if self._hero_pool:
-            self._hero_idx = max(0, min(len(self._hero_pool) - 1, int(idx)))
-
-
-class VinylShowcaseController:
+class VinylShowcaseController(FilmstripJobs):
     """黑胶展厅与黄铜刻度主舞台控制器：巨幅单画 + 策展台 + 横向胶片微缩拾取带。"""
 
     _FILM_WINDOW_PAD = 18
     _FILM_CACHE_MAX = 96
-
     def __init__(self, app):
         self.app = app
+        self._main_jobs = LatestJobPool(2, "wp-vinyl")
+        self._main_cancel_event = threading.Event()
+        self._artwork_paused = False
         self._items, self._idx = [], 0
         self._stage = self._main_cv = self._main_img_id = None
         self._main_photo = self._main_photo_size = self._main_pil = None
+        self._display_sid = self._display_identity = None
         self._main_gen = self._film_gen = self._film_scroll_x = 0
         self._resize_job = self._load_job = self._film_cv = None
-        self._film_photos, self._film_raw, self._film_inflight = {}, {}, set()
-        self._counter_lbl = self._meta_tag = self._title_lbl = self._author_lbl = None
+        self._film_photos, self._film_raw, self._film_inflight = {}, {}, {}
+        self._counter_lbl = self._meta_tag = self._title_lbl = self._author_lbl = self._caption = None
+        self._caption_spacer = None
         self._interval_val_lbl = self._slider = self._apply_btn = self._fav_btn = None
-        self._fav_photo = self._top_frame = self._div_line = self._strip_bar = None
+        self._fav_style = self._top_frame = self._div_line = self._strip_bar = None
         self._film_scale, self._last_stage_sz = current_win_scale(), (0, 0)
         self._ambient_widgets = []
+        self._status_view = None
         self._ambient_bg = self._ambient_target = self._artwork_ambient_bg = None
-        self._apply_hover = self._fav_hover = False
         self._heavy_sync_ts = self._wheel_ts = 0.0
 
     @staticmethod
@@ -188,7 +140,6 @@ class VinylShowcaseController:
             return hx
         except Exception:
             return base_hex
-
     def _apply_ambient_bg(self, col_hex):
         """逐帧同步舞台内部、顶栏、导航、搜索栏、图库工具条与动作按钮底色，消除横切断层。"""
         if not col_hex or not _wp_theme.current_palette().is_dark:
@@ -198,20 +149,17 @@ class VinylShowcaseController:
         for w in list(self._ambient_widgets) + list(getattr(app, "_vinyl_ambient_bg_widgets", ()) or ()):
             if _quiet(w.winfo_exists):
                 _quiet(w.configure, bg=col_hex)
-        if self._apply_btn is not None and not self._apply_hover and _quiet(self._apply_btn.winfo_exists):
-            _quiet(self._apply_btn.configure, bg=col_hex)
         for tab in list(getattr(app, "_vinyl_nav_tabs", ()) or ()):
             if _quiet(tab.winfo_exists):
                 tab.set_bg(col_hex)
         sctrl = getattr(app, "_search_ctrl", None)
         if sctrl is not None and hasattr(sctrl, "set_search_ambient_bg"):
             sctrl.set_search_ambient_bg(col_hex)
-        _sync_gallery_toolbar_bg(getattr(app, "_gallery_toolbar", None), col_hex)
+        _sync_gallery_toolbar_bg(getattr(app, "_gallery_toolbar", None), col_hex, controls=False)
         now = time.monotonic()
         if now - self._heavy_sync_ts >= 0.085:
             self._heavy_sync_ts = now
             self._sync_ambient_controls(col_hex, final=False)
-
     def _sync_ambient_controls(self, col_hex, final=True):
         """同步需重绘的滑轨、收藏心形图标、顶栏微图标与胶片带，彻底消灭滞后与色块补丁。"""
         if not col_hex or not _wp_theme.current_palette().is_dark:
@@ -221,8 +169,8 @@ class VinylShowcaseController:
             self._slider._bg = col_hex
             _quiet(self._slider.configure, bg=col_hex)
             self._slider._redraw()
-        if self._apply_btn is not None and not self._apply_hover and _quiet(self._apply_btn.winfo_exists):
-            _quiet(self._apply_btn.configure, bg=col_hex)
+        if self._apply_btn is not None and _quiet(self._apply_btn.winfo_exists):
+            self._apply_btn.set_host_bg(col_hex)
         if self._fav_btn is not None and _quiet(self._fav_btn.winfo_exists):
             self.refresh_fav()
         for btn in list(getattr(app, "_tb_icon_btns", ()) or ()):
@@ -233,7 +181,6 @@ class VinylShowcaseController:
             trig.set_bg(col_hex)
         _sync_gallery_toolbar_bg(getattr(app, "_gallery_toolbar", None), col_hex)
         self._redraw_filmstrip()
-
     def sync_shell_ambient(self, tab=None):
         """供切页/刷新图库工具条或展开搜索栏后立即对齐当前黑胶微环境底光；功能页复归 pal.win_bg。"""
         pal = _wp_theme.current_palette()
@@ -248,7 +195,6 @@ class VinylShowcaseController:
         self._ambient_target = tgt
         self._apply_ambient_bg(tgt)
         self._sync_ambient_controls(tgt, final=True)
-
     def _transition_ambient(self, tint_hex):
         """0.42s 呼吸平滑过渡全窗微环境底光（无 anim 时直接应用，静止时 0 定时器）。"""
         pal = _wp_theme.current_palette()
@@ -272,34 +218,67 @@ class VinylShowcaseController:
             ease="out_cubic",
             on_done=lambda: (self._apply_ambient_bg(c1), self._sync_ambient_controls(c1, final=True)),
         )
-
-    def reset_state(self):
-        """主题或方案重建时复位画布、环境光动画、列表与控件引用。"""
+    def _cancel_main_work(self):
+        self._main_cancel_event.set()
         self._main_gen += 1
-        self._film_gen += 1
+        self._main_jobs.cancel(self)
         anim = getattr(self.app, "anim", None)
         if anim is not None:
-            anim.cancel("vinyl_ambient")
             anim.cancel("vinyl_main")
         for attr in ("_resize_job", "_load_job"):
             job = getattr(self, attr, None)
             if job:
                 _quiet(self.app.root.after_cancel, job)
                 setattr(self, attr, None)
+
+    def pause_artwork(self):
+        self._artwork_paused = True
+        self._cancel_main_work()
+        self._cancel_film_jobs()
+
+    def resume_artwork(self):
+        self._artwork_paused = False
+        stage = self._stage
+        def visible_resume():
+            if (not self._artwork_paused and stage is not None and self._stage is stage
+                    and _quiet(stage.winfo_ismapped) and self._cur_item()):
+                self._load_main_artwork(self._cur_item())
+                self._prefetch_filmstrip()
+        if stage is not None:
+            try:
+                self.app.root.after_idle(visible_resume)
+            except (AttributeError, tk.TclError):
+                visible_resume()
+
+    def reset_state(self):
+        """主题或方案重建时复位画布、环境光动画、列表与控件引用。"""
+        self._cancel_main_work()
+        self._film_gen += 1
+        anim = getattr(self.app, "anim", None)
+        if anim is not None:
+            anim.cancel("vinyl_ambient")
+        if self._caption is not None:
+            dispose = getattr(self._caption, "dispose", None)
+            if callable(dispose):
+                dispose()
+            else:
+                self._caption.set_item(None)
+        self._clear_status_view()
         self._items.clear()
         self._idx = 0
         self._stage = self._main_cv = self._film_cv = self._slider = self._apply_btn = self._fav_btn = None
-        self._counter_lbl = self._meta_tag = self._title_lbl = self._author_lbl = self._interval_val_lbl = None
+        self._counter_lbl = self._meta_tag = self._title_lbl = self._author_lbl = self._interval_val_lbl = self._caption = None
+        self._caption_spacer = None
         self._top_frame = self._div_line = self._strip_bar = None
         self._ambient_widgets.clear()
         self._ambient_bg = self._ambient_target = self._artwork_ambient_bg = None
-        self._apply_hover = self._fav_hover = False
         self._heavy_sync_ts = self._wheel_ts = 0.0
         self._main_photo = self._main_photo_size = self._main_pil = self._main_img_id = None
+        self._display_sid = self._display_identity = None
         self._film_photos.clear()
         self._film_raw.clear()
-        self._film_inflight.clear()
-        self._film_scroll_x, self._fav_photo, self._last_stage_sz = 0, None, (0, 0)
+        self._cancel_film_jobs()
+        self._film_scroll_x, self._fav_style, self._last_stage_sz = 0, None, (0, 0)
         self._film_scale = current_win_scale()
 
     def build_stage(self, parent):
@@ -320,8 +299,11 @@ class VinylShowcaseController:
         # 左侧巨幅主展画 Canvas（点击灯箱、右键菜单、120ms 节流滚轮翻片）
         art_box = tk.Frame(top, bg=pal.win_bg)
         art_box.grid(row=0, column=0, sticky="nsew", padx=(0, int(36 * CS)))
+        self._caption = CaptionLine(app, art_box, max_chars=108, lines=2, artwork_mood=True)
+        self._caption_spacer = tk.Frame(art_box, bg=pal.win_bg, height=self._caption.label.winfo_reqheight()+int(10*CS))
+        self._caption_spacer.pack(side="bottom", fill="x")
         cv = tk.Canvas(art_box, bg=pal.win_bg, highlightthickness=0, bd=0, cursor="hand2")
-        cv.pack(fill="both", expand=True)
+        cv.pack(side="top", fill="both", expand=True)
         cv.bind("<Configure>", self._on_main_resize)
         cv.bind("<Button-1>", self._on_main_click)
         cv.bind("<Button-3>", self._on_main_menu)
@@ -343,19 +325,19 @@ class VinylShowcaseController:
         tag_row.pack(fill="x", anchor="w")
         tag_dot = tk.Label(tag_row, text="●", bg=pal.win_bg, fg=pal.brass, font=dyn_font(10))
         tag_dot.pack(side="left", padx=(0, int(8 * CS)))
-        self._meta_tag = tk.Label(tag_row, text="UHD 4K  •  CURATED", bg=pal.win_bg, fg=pal.muted,
+        self._meta_tag = tk.Label(tag_row, text=t("UHD 4K  •  精选", "UHD 4K  •  CURATED"), bg=pal.win_bg, fg=pal.muted,
                                   font=dyn_font(12), anchor="w")
         self._meta_tag.pack(side="left")
 
-        self._title_lbl = tk.Label(inner, text="静候画作展开…", bg=pal.win_bg, fg=pal.ink,
+        self._title_lbl = tk.Label(inner, text=_trui("静候画作展开…", 'Preparing artwork…'), bg=pal.win_bg, fg=pal.ink,
                                    font=dyn_font(26), justify="left", anchor="w", wraplength=int(360 * CS))
         self._title_lbl.pack(fill="x", anchor="w", pady=(int(14 * CS), int(8 * CS)))
         self._author_lbl = tk.Label(inner, text="—", bg=pal.win_bg, fg=pal.muted, font=dyn_font(14), anchor="w")
-        self._author_lbl.pack(fill="x", anchor="w", pady=(0, int(28 * CS)))
+        self._author_lbl.pack(fill="x", anchor="w", pady=(0, int(25 * CS)))
 
         iv_hdr = tk.Frame(inner, bg=pal.win_bg)
         iv_hdr.pack(fill="x", pady=(0, int(4 * CS)))
-        iv_lbl = tk.Label(iv_hdr, text="ROTATION INTERVAL", bg=pal.win_bg, fg=pal.muted, font=dyn_font(12))
+        iv_lbl = tk.Label(iv_hdr, text=t("轮换间隔", "ROTATION INTERVAL"), bg=pal.win_bg, fg=pal.muted, font=dyn_font(12))
         iv_lbl.pack(side="left")
         try:
             cur_iv = int((app.st or {}).get("interval_min", 60))
@@ -372,26 +354,17 @@ class VinylShowcaseController:
 
         act_row = tk.Frame(inner, bg=pal.win_bg)
         act_row.pack(fill="x", anchor="w")
-        _btn_bg = lambda: self._ambient_bg or _wp_theme.current_palette().win_bg
-
-        apply_btn = tk.Label(act_row, text="设为桌面壁纸", bg=pal.win_bg, fg=pal.ink, font=dyn_font(14),
-                             padx=int(22 * CS * sc), pady=int(9 * CS * sc),
-                             highlightthickness=1, highlightbackground=pal.brass, cursor="hand2")
-        apply_btn.pack(side="left")
-        apply_btn.bind("<Enter>", lambda _e: (setattr(self, "_apply_hover", True),
-                       apply_btn.configure(bg=_wp_theme.current_palette().elevated)))
-        apply_btn.bind("<Leave>", lambda _e: (setattr(self, "_apply_hover", False),
-                       apply_btn.configure(bg=_btn_bg())))
-        apply_btn.bind("<Button-1>", lambda _e: self._apply_current())
-        self._apply_btn = apply_btn
-
-        fav_btn = tk.Label(act_row, bg=pal.win_bg, padx=int(12 * CS * sc), pady=int(9 * CS * sc),
-                           highlightthickness=1, highlightbackground=pal.hairline, cursor="hand2")
-        fav_btn.pack(side="left", padx=(int(12 * CS), 0), fill="y")
-        fav_btn.bind("<Enter>", lambda _e: (setattr(self, "_fav_hover", True), self.refresh_fav()))
-        fav_btn.bind("<Leave>", lambda _e: (setattr(self, "_fav_hover", False), self.refresh_fav()))
-        fav_btn.bind("<Button-1>", lambda _e: self._toggle_fav_current())
-        self._fav_btn = fav_btn
+        # Same button mechanics as dialogs/settings; retain the vinyl brass
+        # outline and translucent ambient fill rather than recoloring the theme.
+        self._apply_btn = RoundedButton(act_row, text=_trui("设为桌面壁纸", "Apply wallpaper"),
+            command=self._apply_current, variant="ghost", host_bg=pal.win_bg,
+            fg=pal.ink, border=pal.brass, hover_border=pal.brass, font=dyn_font(14),
+            padx=22, pady=9)
+        self._apply_btn.pack(side="left")
+        self._fav_btn = RoundedButton(act_row, command=self._toggle_fav_current, icon="heart",
+            variant="ghost", host_bg=pal.win_bg, fg=pal.muted, border=pal.hairline,
+            hover_border=pal.brass)
+        self._fav_btn.pack(side="left", padx=(int(12 * CS), 0))
         self.refresh_fav()
 
         # 底部无框横向胶片微缩拾取带（统一走唯一倍率 sc = current_win_scale()）
@@ -416,12 +389,14 @@ class VinylShowcaseController:
 
         self._ambient_bg = self._ambient_target = self._artwork_ambient_bg = pal.win_bg
         self._ambient_widgets = [
-            stage, top, art_box, cv, info, inner, tag_row, tag_dot,
-            self._meta_tag, self._title_lbl, self._author_lbl,
+            stage, top, art_box, cv, self._caption_spacer, info, inner, tag_row, tag_dot,
+            self._meta_tag, self._title_lbl, self._author_lbl, self._caption.label,
             iv_hdr, iv_lbl, self._interval_val_lbl, act_row,
             strip_bar, self._counter_lbl, fcv,
         ]
         stage.bind("<Configure>", self._on_stage_resize)
+        stage.bind("<Destroy>", lambda e: (self._cancel_main_work(), self._cancel_film_jobs())
+                   if e.widget is stage and self._stage is stage else None, add="+")
         register_scale_listener(self._on_scale_change)
         return stage
 
@@ -430,10 +405,8 @@ class VinylShowcaseController:
         if not _wp_theme.current_palette().is_dark or self._stage is None or not _quiet(self._stage.winfo_exists):
             return
         sc = float(sc)
-        if self._apply_btn is not None:
-            _quiet(self._apply_btn.configure, padx=int(22 * CS * sc), pady=int(9 * CS * sc))
+        # RoundedButton owns its own scale listener and geometry.
         if self._fav_btn is not None:
-            _quiet(self._fav_btn.configure, padx=int(12 * CS * sc), pady=int(9 * CS * sc))
             self.refresh_fav()
         if self._slider is not None:
             self._slider.rescale(sc)
@@ -445,8 +418,9 @@ class VinylShowcaseController:
             self._film_scale = sc
             self._film_gen += 1
             self._film_raw.clear()
-            self._film_inflight.clear()
+            self._cancel_film_jobs()
             self._prefetch_filmstrip()
+        self._position_art_caption()
         self._redraw_filmstrip()
 
     def _on_stage_resize(self, e):
@@ -467,11 +441,12 @@ class VinylShowcaseController:
             _quiet(self._strip_bar.pack_configure, padx=px)
         if self._title_lbl is not None:
             _quiet(self._title_lbl.configure, wraplength=max(int(280 * CS), int(sw * 0.34)))
+        self._position_art_caption()
         self._redraw_filmstrip()
 
     @staticmethod
     def _fmt_interval(m):
-        return f"{m // 60}h" if m >= 60 and m % 60 == 0 else f"{m}m"
+        return fmt_interval_short(m)
 
     def _on_slider_change(self, m):
         app = self.app
@@ -511,38 +486,58 @@ class VinylShowcaseController:
                 is_fav = bool(self.app._is_item_favorited(it))
             except Exception:
                 is_fav = bool(it.get("_fav"))
-        px = max(16, int(18 * CS * current_win_scale()))
-        col = pal.brass if is_fav else pal.muted
-        ic = draw_minimal_icon("heart_fill" if is_fav else "heart", px, _hex2rgb(col) + (255,))
-        bg_hex = pal.elevated if self._fav_hover else (self._ambient_bg or pal.win_bg)
-        bg_im = Image.new("RGBA", (px, px), _hex2rgb(bg_hex) + (255,))
-        bg_im.alpha_composite(ic, (0, 0))
-        self._fav_photo = ImageTk.PhotoImage(bg_im.convert("RGB"))
-        _quiet(btn.configure, bg=bg_hex, image=self._fav_photo,
-               highlightbackground=(pal.brass if is_fav else pal.hairline))
+        btn.set_host_bg(self._ambient_bg or pal.win_bg)
+        style = is_fav, pal.brass, pal.muted, pal.hairline
+        if style != self._fav_style:
+            self._fav_style = style
+            btn.set_icon("heart_fill" if is_fav else "heart")
+            col = pal.brass if is_fav else pal.muted
+            btn.set_state(fg=col, hover_fg=pal.brass,
+                          border=pal.brass if is_fav else pal.hairline, hover_border=pal.brass)
+
+    def _clear_status_view(self):
+        frame, self._status_view = self._status_view, None
+        if frame is not None:
+            _quiet(frame.destroy)
+
+    def show_status_view(self, icon, title, sub="", actions=()):
+        """Expose the same recovery actions as the wall; never leave old art interactive."""
+        if self._items:
+            self.set_items([])
+        self._clear_status_view()
+        if self._stage is None or not _quiet(self._stage.winfo_exists):
+            return
+        from wp_grid_helpers import render_empty_state
+        frame = tk.Frame(self._stage, bg=_wp_theme.current_palette().win_bg)
+        self._status_view = frame
+        frame.place(x=0, y=0, relwidth=1, relheight=1)
+        frame.lift()
+        render_empty_state(frame, icon, title, sub, actions)
 
     def set_items(self, items):
         """更新展厅壁纸列表，立即清理旧批次 _film_raw 内存并刷新主展画与胶片带。"""
         self._items = list(items or [])
-        keep_sids = {it.get("sid") for it in self._items if it and it.get("sid")}
-        for stale in [s for s in list(self._film_raw) if s not in keep_sids]:
+        keep_keys = {film_identity(it) for it in self._items if it and it.get("sid")}
+        for stale in set(self._film_raw) - keep_keys:
             self._film_raw.pop(stale, None)
-        self._film_inflight.intersection_update(keep_sids)
+        self._cancel_film_jobs(keep_keys)
         if not self._items:
+            self._cancel_main_work()
+            self._film_gen += 1
             self._idx = 0
             self._film_photos.clear()
             self._film_raw.clear()
-            self._film_inflight.clear()
+            self._cancel_film_jobs()
             self._update_meta(None)
             self._transition_ambient(_wp_theme.current_palette().win_bg)
             self._redraw_filmstrip()
             self._draw_empty_main()
             return
+        self._clear_status_view()
         if self._idx >= len(self._items):
             self._idx = 0
         self._film_scroll_x = 0
         self.select(self._idx)
-        self._prefetch_filmstrip()
 
     def step(self, delta):
         """前后翻片（支持键盘左右方向键与主展画滚轮）。"""
@@ -555,6 +550,10 @@ class VinylShowcaseController:
             return
         self._idx = max(0, min(len(self._items) - 1, int(idx)))
         it = self._items[self._idx]
+        if self._display_identity != _artwork_identity(it, self._preview_cap_dims()):
+            # Do not show a previous photo underneath the next photo's caption.
+            self._cancel_main_work()
+            self._draw_main_placeholder(t("画作加载中…", "Loading artwork…"))
         self._update_meta(it)
         self.refresh_fav()
         self._ensure_film_visible(self._idx)
@@ -563,30 +562,34 @@ class VinylShowcaseController:
         self._load_main_artwork(it)
 
     def _update_meta(self, item):
+        if self._caption is not None: self._caption.set_item(item)
         n = len(self._items)
         if self._counter_lbl is not None:
             _quiet(self._counter_lbl.configure, text=f"{(f'{self._idx + 1:02d}' if n else '00')} / {n:02d}")
         if not item:
-            if self._meta_tag is not None: _quiet(self._meta_tag.configure, text="UHD 4K  •  EMPTY")
-            if self._title_lbl is not None: _quiet(self._title_lbl.configure, text="暂无可展出的画作")
-            if self._author_lbl is not None: _quiet(self._author_lbl.configure, text="点击右上角刷新或切换图源")
+            if self._meta_tag is not None: _quiet(self._meta_tag.configure, text=t("UHD 4K  •  空", "UHD 4K  •  EMPTY"))
+            if self._title_lbl is not None: _quiet(self._title_lbl.configure, text=_trui("暂无可展出的画作", 'No artwork yet'))
+            if self._author_lbl is not None: _quiet(self._author_lbl.configure, text=_trui("点击右上角刷新或切换图源", 'Refresh or change the source'))
             return
-        src, res = (src_name_of(item) or "CURATED").upper(), (res_tag_of(item) or "UHD 4K")
-        author, title = (item.get("author") or "Unknown Artist"), (item.get("label") or "Untitled Study")
+        src, res = display_source_name(src_name_of(item) or t("精选", "CURATED")).upper(), (res_tag_of(item) or "UHD 4K")
+        author, title = (item.get("author") or t("未知作者", "Unknown Artist")), (item.get("label") or t("无题", "Untitled Study"))
         if self._meta_tag is not None: _quiet(self._meta_tag.configure, text=f"{res}  •  {src}")
         if self._title_lbl is not None: _quiet(self._title_lbl.configure, text=title)
         if self._author_lbl is not None: _quiet(self._author_lbl.configure, text=f"{author}  /  {res}")
 
-    def _draw_empty_main(self):
+    def _draw_main_placeholder(self, text):
         cv = self._main_cv
+        self._display_sid = self._display_identity = None
+        self._main_photo = self._main_photo_size = self._main_pil = self._main_img_id = None
         if cv is None:
             return
-        pal = _wp_theme.current_palette()
         _quiet(cv.delete, "all")
-        self._main_img_id = None
         rw, rh = _quiet(cv.winfo_width) or 0, _quiet(cv.winfo_height) or 0
-        w, h = max(200, rw if rw > 10 else 200), max(160, rh if rh > 10 else 160)
-        _quiet(cv.create_text, w // 2, h // 2, text="NO ARTWORK", fill=pal.muted, font=dyn_font(13))
+        w, h = max(200, rw), max(160, rh)
+        _quiet(cv.create_text, w // 2, h // 2, text=text, fill=_wp_theme.current_palette().muted, font=dyn_font(13))
+
+    def _draw_empty_main(self):
+        self._draw_main_placeholder(t("暂无画作", "NO ARTWORK"))
 
     def _target_main_size(self):
         cv = self._main_cv
@@ -597,12 +600,20 @@ class VinylShowcaseController:
         tw, th = (int(ch * 1.6), ch) if (cw / ch > 1.6) else (cw, int(cw / 1.6))
         return max(160, tw), max(100, th)
 
+    def _position_art_caption(self):
+        if self._caption is not None and self._main_cv is not None and self._caption_spacer is not None:
+            target = self._target_main_size()
+            self._caption.place_below(self._main_cv, self._caption_spacer, target)
+
     def _on_main_resize(self, _e=None):
+        self._position_art_caption()
         if not self._cur_item():
             return
-        if self._resize_job:
-            _quiet(self.app.root.after_cancel, self._resize_job)
-        self._resize_job = self.app.root.after(180, lambda: self._load_main_artwork(self._cur_item()))
+        self._cancel_main_work()
+        def reload_current():
+            self._resize_job = None
+            self._load_main_artwork(self._cur_item())
+        self._resize_job = self.app.root.after(180, reload_current)
 
     def _on_main_click(self, _e=None):
         it = self._cur_item()
@@ -642,20 +653,25 @@ class VinylShowcaseController:
                 cv.delete("all")
                 self._main_photo, self._main_photo_size = ImageTk.PhotoImage(pil), pil.size
                 self._main_img_id = cv.create_image(cx, cy, image=self._main_photo, anchor="center")
-                return
-            cv.coords(self._main_img_id, cx, cy)
-            if dissolve and prev_pil is not None and prev_pil.size == pil.size and anim is not None:
-                def _step(e):
-                    if gen == self._main_gen and self._main_photo is not None:
-                        try:
-                            self._main_photo.paste(pil if e >= 0.999 else Image.blend(prev_pil, pil, e))
-                        except Exception:
-                            pass
-                anim.to("vinyl_main", 0.24, _step, ease="out_cubic", on_done=lambda: _step(1.0))
             else:
-                if anim is not None:
-                    anim.cancel("vinyl_main")
-                self._main_photo.paste(pil)
+                cv.coords(self._main_img_id, cx, cy)
+                if dissolve and prev_pil is not None and prev_pil.size == pil.size and anim is not None:
+                    def _step(e):
+                        if gen == self._main_gen and self._main_photo is not None:
+                            try:
+                                self._main_photo.paste(pil if e >= 0.999 else Image.blend(prev_pil, pil, e))
+                            except Exception:
+                                pass
+                    anim.to("vinyl_main", 0.24, _step, ease="out_cubic", on_done=lambda: _step(1.0))
+                else:
+                    if anim is not None:
+                        anim.cancel("vinyl_main")
+                    self._main_photo.paste(pil)
+            self._display_sid = str((self._cur_item() or {}).get("sid") or "")
+            self._display_identity = _artwork_identity(self._cur_item() or {}, self._preview_cap_dims())
+            if self._caption is not None:
+                self._caption.set_artwork(self._cur_item(), pil)
+                self._caption.place_below(cv, self._caption_spacer, pil.size)
         except Exception as e:
             log(f"vinyl present fail {e}")
 
@@ -668,10 +684,13 @@ class VinylShowcaseController:
         return max(1920, min(sw, 2560)), max(1200, min(sh, 1600))
 
     def _load_main_artwork(self, item):
-        """两阶段加载主展画：本地缩略图秒出 + 70ms 防抖限幅高清升级，落盘后自动触发缓存 GC。"""
-        if not item:
+        """Prioritize the latest selection/resize; validate before publishing or caching."""
+        if not item or self._artwork_paused:
             return
         app, pal = self.app, _wp_theme.current_palette()
+        self._main_cancel_event.set()
+        self._main_cancel_event = cancel_event = threading.Event()
+        self._main_jobs.cancel(self)
         self._main_gen += 1
         gen = self._main_gen
         if self._load_job is not None:
@@ -679,113 +698,145 @@ class VinylShowcaseController:
             self._load_job = None
         size, rad, sid = self._target_main_size(), max(6, int(10 * CS)), item.get("sid", "")
         cap_w, cap_h = self._preview_cap_dims()
-
-        cached_thumb, tint_ref = load_cached_thumb(sid), [None]
+        identity = _artwork_identity(item, (cap_w, cap_h))
+        kind, _, source = identity
+        if self._display_identity != identity and self._display_sid is not None:
+            self._draw_main_placeholder(t("画作加载中…", "Loading artwork…"))
+        cached_thumb, tcache, tint_ref = None, "", [None]
+        if kind == "remote":
+            try:
+                tcache = thumb_path(sid)
+                cached_thumb = read_active(tcache, cancel_event, 2 * 1024 * 1024)
+            except RequestCancelled:
+                return
+            except (OSError, ValueError):
+                cached_thumb = None
+        def present(pil, tint, dissolve, transition=True):
+            if cancel_event.is_set() or gen != self._main_gen:
+                return
+            if transition:
+                self._transition_ambient(tint)
+            self._present_main(pil, gen, dissolve=dissolve)
+            if self._display_sid == str(sid or ""):
+                self._display_identity = identity
+        def picture(rgb):
+            tint = tint_ref[0] or (
+                self.extract_ambient_tint(rgb, base_hex=pal.win_bg) if pal.is_dark else pal.win_bg)
+            return _fit_cover_rounded(rgb, size, rad, _hex2rgb(tint)), tint
         if cached_thumb:
             try:
-                with Image.open(io.BytesIO(cached_thumb)) as im:
-                    rgb0 = im.convert("RGB")
-                    t_hex = self.extract_ambient_tint(rgb0, base_hex=pal.win_bg) if pal.is_dark else pal.win_bg
-                    tint_ref[0] = t_hex
-                    pil0 = _fit_cover_rounded(rgb0, size, rad, _hex2rgb(t_hex))
-                self._transition_ambient(t_hex)
-                self._present_main(pil0, gen, dissolve=True)
+                pil, tint = picture(decode_rgb(cached_thumb, cancel_event, 2_000_000))
+                tint_ref[0] = tint
+                present(pil, tint, True)
+            except RequestCancelled:
+                return
+            except Exception:
+                cached_thumb = None  # corrupt same-photo cache: try a fresh source once
+        def fetch(url, timeout):
+            with cancellable_slot(_PROXY_SEM, cancel_event):
+                return interactive_download(http_get, _default_http_get, url, cancel_event,
+                                            timeout=timeout, retries=1)
+        def cache(path, data, gc_cache):
+            try:
+                write_active(path, data, cancel_event, writer=atomic_write)
+                check_cancelled(cancel_event)
+                gc_cache()
+            except RequestCancelled:
+                raise
+            except Exception:
+                pass  # valid image display survives a non-writable cache
+        def failed():
+            if not cancel_event.is_set() and gen == self._main_gen and (kind != "remote" or self._display_identity != identity):
+                note = (t("本地图像不存在或无法读取", "Local image missing or unreadable")
+                        if kind in ("local", "missing_local") else t("画作加载失败，滚轮翻片或刷新重试", "Artwork failed to load. Scroll or refresh to retry."))
+                self._draw_main_placeholder(note)
+                if self._caption is not None:
+                    self._caption.mark_unavailable(item)
+        def work():
+            finished = False
+            try:
+                check_cancelled(cancel_event)
+                if kind != "remote":
+                    if kind == "local" and os.path.isfile(source):
+                        rgb = decode_rgb(read_active(source, cancel_event), cancel_event, orient=True)
+                        pil, tint = picture(rgb)
+                        check_cancelled(cancel_event)
+                        app._ui(lambda p=pil, th=tint: present(p, th, False))
+                        finished = True
+                    return  # never treat an invalid/offline local mapping as a remote request
+                if not cached_thumb:
+                    try:
+                        url = thumb_url(item)
+                        data = fetch(url, 25) if classify_image_request({}, url) == "remote" else None
+                        if data:
+                            rgb = decode_rgb(data, cancel_event, 2_000_000)
+                            pil, tint = picture(rgb)
+                            check_cancelled(cancel_event)
+                            tint_ref[0] = tint
+                            if tcache and len(data) <= 2 * 1024 * 1024:
+                                cache(tcache, data, _wp_sources._gc_thumb_cache)
+                            check_cancelled(cancel_event)
+                            app._ui(lambda p=pil, th=tint: present(p, th, True))
+                    except RequestCancelled:
+                        raise
+                    except Exception as e:
+                        if not cancel_event.is_set():
+                            log(f"vinyl thumb stage fail {sid}: {e}")
+                check_cancelled(cancel_event)
+                pcache, rgb = "", None
+                try:
+                    pcache = _preview_cache_path(item, source, (cap_w, cap_h))
+                    if pcache:
+                        rgb = decode_rgb(read_active(pcache, cancel_event), cancel_event)
+                except RequestCancelled:
+                    raise
+                except Exception:
+                    pass  # bad same-photo preview cache must not mask source fallback
+                if rgb is None:
+                    from_source = False
+                    try:
+                        data = fetch(source, 30)
+                        if not data:
+                            raise OSError("empty source image")
+                        rgb = decode_rgb(data, cancel_event)
+                        from_source = True
+                    except RequestCancelled:
+                        raise
+                    except Exception:
+                        # Legacy SID-only preview is offline fallback, not an exact hit.
+                        old = legacy_preview_path(item, source)
+                        if not old:
+                            return
+                        rgb = decode_rgb(read_active(old, cancel_event), cancel_event)
+                    if pcache and from_source:
+                        if rgb.width > cap_w or rgb.height > cap_h:
+                            capped = rgb.copy()
+                            capped.thumbnail((cap_w, cap_h), Image.LANCZOS)
+                            buf = io.BytesIO()
+                            capped.save(buf, "JPEG", quality=90)
+                            data = buf.getvalue()
+                        cache(pcache, data, _wp_sources._gc_preview_cache)
+                check_cancelled(cancel_event)
+                need_tint = tint_ref[0] is None
+                pil, tint = picture(rgb)
+                check_cancelled(cancel_event)
+                app._ui(lambda p=pil, th=tint, nt=need_tint: present(p, th, False, nt))
+                finished = True
+            except RequestCancelled:
+                cancel_event.set()
             except Exception:
                 pass
-
-        def _spawn_net():
+            finally:
+                if not finished and not cancel_event.is_set():
+                    app._ui(failed)
+        def spawn():
             self._load_job = None
-            if gen != self._main_gen:
-                return
-
-            def work():
-                # 阶段一：拉取缩略图并提取微环境底光，落盘后触发 _gc_thumb_cache
-                if not cached_thumb and gen == self._main_gen:
-                    try:
-                        full = str(item.get("full") or "")
-                        if sid[:1] == "l" and os.path.isfile(full):
-                            data = make_local_thumb(full, sid)
-                        else:
-                            with _PROXY_SEM:
-                                if gen != self._main_gen:
-                                    return
-                                data = http_get(thumb_url(item), timeout=25, retries=1)
-                            if data:
-                                try:
-                                    with atomic_write(thumb_path(sid)) as f:
-                                        f.write(data)
-                                    _wp_sources._gc_thumb_cache()
-                                except Exception:
-                                    pass
-                        if data and gen == self._main_gen:
-                            with Image.open(io.BytesIO(data)) as im:
-                                rgb1 = im.convert("RGB")
-                                t_hex = self.extract_ambient_tint(rgb1, base_hex=pal.win_bg) if pal.is_dark else pal.win_bg
-                                tint_ref[0] = t_hex
-                                pil = _fit_cover_rounded(rgb1, size, rad, _hex2rgb(t_hex))
-                            app._ui(lambda p=pil, th=t_hex: (
-                                self._transition_ambient(th) if gen == self._main_gen else None,
-                                self._present_main(p, gen, dissolve=True),
-                            ))
-                    except Exception as e:
-                        log(f"vinyl thumb stage fail {sid}: {e}")
-
-                # 阶段二：按屏幕合理限幅下载高清预览图，超限缩图落盘后立即 _gc_preview_cache
-                try:
-                    if gen != self._main_gen:
-                        return
-                    pcache, hd_data, from_net = _preview_cache_path(sid), None, False
-                    full = str(item.get("full") or "")
-                    if os.path.isfile(pcache):
-                        with open(pcache, "rb") as f:
-                            hd_data = f.read()
-                    elif full and not full.startswith(("http://", "https://")) and os.path.isfile(full):
-                        with open(full, "rb") as f:
-                            hd_data = f.read()
-                    else:
-                        hd_url = _wp_sources.full_url(item, cap_w, cap_h)
-                        if hd_url and str(hd_url).startswith(("http://", "https://")):
-                            with _PROXY_SEM:
-                                if gen != self._main_gen:
-                                    return
-                                hd_data = http_get(hd_url, timeout=30, retries=1)
-                            from_net = bool(hd_data)
-                    if hd_data and gen == self._main_gen:
-                        with Image.open(io.BytesIO(hd_data)) as im:
-                            hd_rgb = im.convert("RGB")
-                            if from_net:
-                                try:
-                                    if hd_rgb.width > cap_w or hd_rgb.height > cap_h:
-                                        capped = hd_rgb.copy()
-                                        capped.thumbnail((cap_w, cap_h), Image.LANCZOS)
-                                        buf = io.BytesIO()
-                                        capped.save(buf, "JPEG", quality=90)
-                                        save_bytes = buf.getvalue()
-                                    else:
-                                        save_bytes = hd_data
-                                    with atomic_write(pcache) as f:
-                                        f.write(save_bytes)
-                                    _wp_sources._gc_preview_cache()
-                                except Exception:
-                                    pass
-                            need_tint = tint_ref[0] is None
-                            t_hex = tint_ref[0] or (
-                                self.extract_ambient_tint(hd_rgb, base_hex=pal.win_bg) if pal.is_dark else pal.win_bg
-                            )
-                            hd_pil = _fit_cover_rounded(hd_rgb, size, rad, _hex2rgb(t_hex))
-                        app._ui(lambda p=hd_pil, th=t_hex, nt=need_tint: (
-                            self._transition_ambient(th) if (nt and gen == self._main_gen) else None,
-                            self._present_main(p, gen, dissolve=False),
-                        ))
-                except Exception:
-                    pass
-
-            threading.Thread(target=work, daemon=True).start()
-
+            if not cancel_event.is_set() and gen == self._main_gen:
+                self._main_jobs.submit(self, work)
         try:
-            self._load_job = app.root.after(70, _spawn_net)
+            self._load_job = app.root.after(70, spawn)
         except Exception:
-            _spawn_net()
+            spawn()
 
     # ── 底部横向胶片微缩拾取带（滑动窗口加载 + 透明圆角实时合底光）────
 
@@ -826,79 +877,6 @@ class VinylShowcaseController:
         if 0 <= idx < len(self._items):
             self.select(idx)
 
-    def _prune_film_cache(self, anchor_idx):
-        """超限按距当前中心距离淘汰最远胶片缓存，防止大图库长驻内存膨胀。"""
-        if len(self._film_raw) <= self._FILM_CACHE_MAX:
-            return
-        pos_map = {it.get("sid"): i for i, it in enumerate(self._items) if it and it.get("sid")}
-        ranked = sorted(self._film_raw.keys(), key=lambda s: abs(pos_map.get(s, -9999) - anchor_idx), reverse=True)
-        for s in ranked[: len(self._film_raw) - self._FILM_CACHE_MAX]:
-            self._film_raw.pop(s, None)
-
-    def _prefetch_filmstrip(self, center_idx=None):
-        """围绕当前焦点/视口滑动窗口按需加载全部列表胶片缩略图（无 36 张截断）。"""
-        if not self._items:
-            return
-        app, pool, fgen = self.app, getattr(self.app, "_thumb_pool", None), self._film_gen
-        fw, fh, gap = self._film_metrics()
-        center = self._idx if center_idx is None else max(0, min(len(self._items) - 1, int(center_idx)))
-        rw = (_quiet(self._film_cv.winfo_width) or 0) if self._film_cv is not None else 0
-        vw = max(200, rw if rw > 10 else 600)
-        vis_i0, vis_i1 = max(0, self._film_scroll_x // (fw + gap)), min(len(self._items), (self._film_scroll_x + vw) // (fw + gap) + 2)
-        lo, hi = max(0, min(center, vis_i0) - self._FILM_WINDOW_PAD), min(len(self._items), max(center, vis_i1) + self._FILM_WINDOW_PAD)
-        for i in sorted(range(lo, hi), key=lambda k: abs(k - center)):
-            it = self._items[i]
-            sid = it.get("sid")
-            if not sid or sid in self._film_raw or sid in self._film_inflight:
-                continue
-            self._film_inflight.add(sid)
-
-            def _load(item=it, s=sid, fg=fgen, w=fw, h=fh, anc=center):
-                if fg != self._film_gen:
-                    return
-                raw = None
-                try:
-                    data = load_cached_thumb(s)
-                    if data is None:
-                        full = str(item.get("full") or "")
-                        if s[:1] == "l" and os.path.isfile(full):
-                            data = make_local_thumb(full, s)
-                        else:
-                            with _PROXY_SEM:
-                                if fg != self._film_gen:
-                                    return
-                                data = http_get(thumb_url(item), timeout=20, retries=1)
-                            if data:
-                                try:
-                                    with atomic_write(thumb_path(s)) as f:
-                                        f.write(data)
-                                    _wp_sources._gc_thumb_cache()
-                                except Exception:
-                                    pass
-                    if data and fg == self._film_gen:
-                        with Image.open(io.BytesIO(data)) as im:
-                            raw = _fit_cover_rounded(im.convert("RGB"), (w, h), max(3, int(5 * CS)), bg_rgb=None)
-                except Exception:
-                    raw = None
-
-                def _commit(s_=s, raw_=raw, fg_=fg, w_=w, h_=h, a_=anc):
-                    if fg_ != self._film_gen:
-                        return
-                    self._film_inflight.discard(s_)
-                    if raw_ is None or raw_.size != (w_, h_):
-                        return
-                    self._film_raw[s_] = raw_
-                    self._prune_film_cache(a_)
-                    self._redraw_filmstrip()
-
-                app._ui(_commit)
-
-            if pool is not None:
-                if not pool.submit(_load, key=("vinyl_film", fgen, sid)):
-                    self._film_inflight.discard(sid)
-            else:
-                threading.Thread(target=_load, daemon=True).start()
-
     @staticmethod
     def _compose_film_frame(raw_img, bg_rgb, is_cur):
         """将透明圆角 RGBA 胶片帧实时合成到当前环境底色 bg_rgb（零纯黑脏角、零滞后）。"""
@@ -929,8 +907,8 @@ class VinylShowcaseController:
             i0, i1 = max(0, self._film_scroll_x // step), min(len(self._items), (self._film_scroll_x + vw) // step + 2)
             bg_rgb = _hex2rgb(self._ambient_bg) if self._ambient_bg else pal.win_bg_rgb
             for i in range(i0, i1):
-                x, sid, is_cur = i * step - self._film_scroll_x + 2, self._items[i].get("sid", ""), (i == self._idx)
-                raw = self._film_raw.get(sid)
+                x, identity, is_cur = i * step - self._film_scroll_x + 2, film_identity(self._items[i]), (i == self._idx)
+                raw = self._film_raw.get(identity)
                 if raw is not None and raw.size == (fw, fh):
                     ph = ImageTk.PhotoImage(self._compose_film_frame(raw, bg_rgb, is_cur))
                     self._film_photos[i] = ph
