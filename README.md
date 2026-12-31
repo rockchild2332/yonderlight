@@ -17,6 +17,8 @@
 
 Yonderlight is a quiet desktop wallpaper gallery for Windows. It turns the daily choice of a wallpaper into a small moment of discovery. Browse landscapes, build a personal collection, or let your desktop change with the passing hours.
 
+> Perhaps the most moving thing about Yonderlight isn’t finding a random landscape, but being reminded, each time you look at your screen, that **this very moment is unfolding.**
+
 Two visual identities. One consistent experience.
 
 ## A gallery in two moods
@@ -111,6 +113,8 @@ macOS and Linux are not supported by this Windows release. Feedback and reproduc
 ## 简体中文
 
 **彼方**是一款面向 Windows 的轻量壁纸管理软件。每天打开一扇小小的窗，看一看远处的风景。
+
+> 彼方最动人的地方，也许并不是随机换到一张风景，而是让人每次望向屏幕，都能意识到：**此刻正在发生。**
 
 黑胶展厅以沉静的暗色和单幅作品为中心，羊皮纸画廊则用温暖明亮的照片墙浏览图片。两种外观保留各自的气质，搜索、预览、收藏、标签、轮换和设置使用一致的功能与交互。
 
