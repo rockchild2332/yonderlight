@@ -1,0 +1,19 @@
+# Git 换行策略（2026-10-04 新增）
+#
+# 为什么要显式声明：本项目两个 .bat 打包脚本在仓库里是 **LF 换行**，
+# cmd.exe 解析 .bat 要求 CRLF —— 纯 LF 会让 cmd 逐字节错位，实测症状是
+# `'ython.exe"' 不是内部或外部命令` / `'RPY_LAUNCHER' 不是内部或外部命令`：
+# 变量名被从中间截断（%P%Y_LAUNCHER% 被拆成 'RPY_LAUNCHER'），打包直接失败。
+# 仅靠 core.autocrlf=true 在**本机**恰好能兜住（工作区检出时转成 CRLF），
+# 但换机器 / 改配置 / 用别的工具编辑都可能再踩。显式声明才是可靠做法。
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Python 源码按 LF 存储（跨编辑器一致），检出时 Windows Python 也能正常读
+*.py text eol=lf
+
+# 二进制资源不做任何换行转换
+*.jpg binary
+*.png binary
+*.ico binary
+*.exe binary

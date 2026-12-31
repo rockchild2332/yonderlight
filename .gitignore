@@ -1,0 +1,56 @@
+# User data, credentials and backups
+data/
+src/data/
+backup/
+backups/
+settings.json
+settings.json.*
+library_state.json
+library_state.json.*
+
+# Secrets and local environment
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Python
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*.pyd
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+
+# Packaging and generated files
+_internal/
+dist/
+build/
+*.exe
+*.spec
+_old*/
+*_old_*/
+_zz_trash_tmp*/
+
+# Logs, temporary files and internal reports
+*.log
+*.tmp
+*.tmp.*
+*.bak
+*.lock
+test_log.txt
+审查报告_*/
+代码审查报告_*.md
+
+# OS and editors
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/
